@@ -1,14 +1,35 @@
-# Pixel NNAPI Probe
+# Offline Pixel 6a Speech-to-Text (Voice Probe & Roadmap)
 
-Read-only, offline capability probe for normal Android app processes. No root, microphone, network, model download, or vendor-private APIs. Lists NNAPI devices and tries three fixed graphs (quantized ADD, float ADD, and float fully connected), compiling separately for each listed device with no other device in the selection list.
+Project objective: an offline speech-to-text (STT) application for the Google Pixel 6a (GS101 "bluejay" running GrapheneOS), delivering high-accuracy offline voice input with Arm64 NEON CPU as the dependable baseline, and exploring Tensor EdgeTPU hardware acceleration if demonstrably supported on-device.
+
+> **Current Repository Status:** This codebase currently implements an offline NNAPI and Vulkan capability probe (`native/probe.c`, `app/src/main/java/org/swordintel/pixelprobe/MainActivity.java`), Android build configuration (`scripts/build-android.sh`, `app/build.gradle`), hardware inventory scripts (`scripts/inventory.sh`, `scripts/tpu-shell.sh`), and an offline ASR scoring tool (`scripts/score_asr.py`). It **does not yet include** audio capture (`AudioRecord`), a microphone pipeline, or a speech recognition engine.
 
 - [Pixel 6a hardware and backend guide](docs/PIXEL_6A.md)
 - [Voice model matrix: EN244, medium.en, turbo and alternatives](docs/MODELS.md)
 - [GrapheneOS TPU discovery and evidence ladder](docs/GRAPHENEOS_TPU.md)
 
-## Quick run on the Pixel in Termux
+## Handset Deployment & Hardware Report
 
-Copy this directory into your Termux home or clone your new repository there:
+To evaluate device capabilities and driver visibility on the physical Pixel 6a under GrapheneOS, obtain the diagnostic report using both the standalone debug APK and native Termux toolchain:
+
+### 1. Standalone Debug APK
+
+Build and install the debug APK using JDK 17, Gradle 8.13, Android SDK platform 35, NDK 27.2.12479018, and CMake 3.22.1:
+
+```sh
+# Build using Gradle or the helper script
+gradle :app:assembleDebug
+# or: sh scripts/build-android.sh
+
+# Install onto connected Pixel 6a
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Open **Pixel NNAPI Probe** on the phone. The app executes `MainActivity.java`, capturing system inventory (Android/SDK version, security patch date, ABIs, available RAM, and storage) and running the native probe via JNI (`native/probe.c`). The APK queries NNAPI accelerator enumeration and tests three fixed graphs using single-device compilation (`Compilation_createForDevices`). It also probes actual Vulkan devices and compute queue families via `native/vulkan_probe.inc` without dispatching GPU shaders. Copy the selectable report from the screen.
+
+### 2. Native Check in Termux
+
+Run the native probe directly inside Termux to compare namespace/linker visibility against the standalone APK (packages can see different driver nodes):
 
 ```sh
 pkg install clang
@@ -17,37 +38,55 @@ clang -std=c11 -O2 -Wall -Wextra -Werror native/probe.c -ldl -o nnapi-probe
 sh scripts/inventory.sh
 ```
 
-If your Termux toolchain lacks the NDK NNAPI header, the local ABI declarations are also usable:
+If the Termux NDK headers lack NNAPI declarations, compile with the fallback ABI:
 ```sh
 clang -std=c11 -O2 -Wall -Wextra -Werror -DPROBE_LOCAL_ABI native/probe.c -ldl -o nnapi-probe
 ./nnapi-probe
 ```
 
-## Normal Android app check
-
-Use JDK 17, Gradle 8.13, Android SDK platform 35, NDK 27.2.12479018 and CMake 3.22.1. Open the source folder in Android Studio, or use installed Gradle and ADB:
-
+Optional ADB diagnostic (read-only service inspection from host):
 ```sh
-gradle :app:assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell sh < scripts/tpu-shell.sh
 ```
 
-Open **Pixel NNAPI Probe** and copy the selectable report. The APK also queries actual Vulkan devices and compute queue families through the Vulkan loader; it does not dispatch a GPU shader. Compare this result with Termux: the two app packages can see different things on a particular OS build. The v0.1 APK configuration targets arm64 Android 10 or later.
+## Interpreting NNAPI Probe Results
 
-## Reading the result
+- **CPU reference is not acceleration:** `nnapi-reference` is a CPU fallback runtime. A PASS on `nnapi-reference` proves only that the software runtime functions; it provides no evidence of TPU capability.
+- **Driver enumeration vs. physical execution:** Enumerating an accelerator driver (e.g., `google-edgetpu`) confirms that the driver is visible to the calling process. Even an exclusive-device `PASS` via `Compilation_createForDevices` only proves that the driver accepted, compiled, and executed the graph without falling back to `nnapi-reference`. It does **not** prove that kernels ran on physical TPU silicon (proprietary drivers may execute internally on CPU), nor does it establish throughput or efficiency gains.
+- **Timing metrics are self-reported:** Driver durations queried via `ANeuralNetworksExecution_getDuration` (`ON_HARDWARE` / `IN_DRIVER`) are vendor-self-reported, frequently unavailable or zero, and do not substitute for end-to-end wall-clock benchmarking.
+- **Probe scope vs. ASR graph complexity:** The current probe tests only three minimal graphs: 4-element `QUANT8 ADD`, 4-element `FP32 ADD`, and a 1×4 → 1×2 `FP32 FULLY_CONNECTED` layer. Passing these toy operations does not prove support for speech recognition graphs, non-linear activations (e.g. GELU, LayerNorm), realistic tensor dimensions, or multi-layer execution.
+- **API lifecycle and SDK scope:** NNAPI is deprecated as of Android 15. Furthermore, Google's Tensor ML SDK beta targets the Pixel 10 family; there is no verified official Tensor ML SDK TPU path for the Pixel 6a (GS101). Production transcription must not rely on unverified vendor driver internals.
 
-- `nnapi-reference` is CPU. A CPU PASS does not show TPU availability.
-- Look for a Google TPU driver, historically `google-edgetpu`. Its name and type may differ by OS version. Listing it only proves visibility.
-- An exclusive-device graph PASS on that driver means the named driver accepted, compiled and returned the right output with no NNAPI CPU fallback. It is not proof the driver ran physical TPU kernels, supports Whisper, or is faster.
-- An unsupported graph or failed execution does not prove all hardware workloads are unsupported. Report the exact device and error rather than guessing.
-- NNAPI is deprecated. This repo probes it, it does not depend on it for production transcription.
+## Implementation Roadmap
 
-Official reference: https://developer.android.com/ndk/guides/neuralnetworks/#device-assignment
+Development is structured into four bounded milestones, establishing a dependable CPU baseline before gating any TPU acceleration work:
 
-## Compare voice models locally
+1. **Milestone 1: Measured Handset Hardware Gate** (`native/probe.c`, candidate gate; validated by `tests/host-smoke.sh` and on-device execution).
+   - Implement an exclusive-device microbenchmark in `native/probe.c` running a Whisper-sized quantized operation (e.g., `FULLY_CONNECTED` with 300 frames flattened to input `[300, 768]` and weights `[3072, 768]`) compiled exclusively for the accelerator via `Compilation_createForDevices`.
+   - Measure 20 warm wall-clock runs (including buffer copy and dispatch overhead) against an Arm64 NEON CPU reference with identical weights and inputs.
+   - Establish an empirical STOP/GO decision gate: proceed to TPU subgraph implementation only if the accelerator driver accepts the operation without fallback and demonstrates a sustained wall-clock advantage over NEON CPU without thermal degradation. Otherwise, stop TPU work and focus on the CPU/Vulkan engine. (Performance ratio thresholds serve as candidate evaluation criteria, not existing measurements or specifications.)
 
-```sh
-python3 scripts/score_asr.py reference.txt en244.txt medium-en.txt turbo.txt
-```
+2. **Milestone 2: Offline AudioRecord + whisper.cpp NEON CPU Baseline** (`app/` `AudioRecord` + JNI, `native/` CPU engine).
+   - Implement native 16 kHz 16-bit mono PCM microphone capture using Android `AudioRecord`.
+   - Integrate `whisper.cpp` optimized for GS101 Arm64 NEON CPU as the primary offline transcription engine.
+   - Acceptance: offline transcription of a standardized test corpus (10 short command phrases and a 90-second sustained dictation passage) scored via `scripts/score_asr.py` to establish reference WER.
 
-Use the same private recordings for each model. Keep recordings and sensitive transcripts outside this repository. Run the source checks with `sh tests/host-smoke.sh` and `sh tests/asr-smoke.sh`; build the Android app with `sh scripts/build-android.sh`. Test fixtures simulate a driver only; they do not validate phone hardware.
+3. **Milestone 3: Gated Representative Quantized Encoder Subgraph** (executed only if Milestone 1 yields a GO decision).
+   - Construct a fixed-shape representative Whisper encoder block (e.g., the Feed-Forward Network block or 2-layer Conv1D Mel stem) using 8-bit quantized tensors (`INT8`/`UINT8`).
+   - Conversion path: do not attempt direct GGML-to-NNAPI conversion. Export from PyTorch/ONNX checkpoints to TFLite/LiteRT using full-integer post-training quantization (PTQ) calibrated on speech Mel spectrograms, or assemble the op graph directly via NDK `ANeuralNetworksModel_*` C APIs.
+   - Verify delegation: when using TFLite delegates, `disallow_nnapi_cpu=true` only disables `nnapi-reference`; verify 100% single-partition delegation to ensure unsupported ops do not silently fall back to TFLite's internal CPU runtime.
+   - Validate tensor accuracy (RMSE, cosine similarity, max absolute error against float CPU reference) and total warm latency including host-to-device buffer transfers.
+
+4. **Milestone 4: Tested Fallback Hardening & UI Integration** (`tests/asr-smoke.sh`, `tests/host-smoke.sh`, `app/` UI).
+   - Ensure the runtime detects missing accelerators, compilation rejections, or execution failures gracefully, falling back to the CPU/NEON baseline with zero dropped audio or transcription divergence.
+   - Validate fallback behavior across device reboots and thermal throttling states.
+
+## Testing & Verification
+
+- **Host Smoke Tests:** Run `sh tests/host-smoke.sh` to compile `native/probe.c` against a simulated NNAPI runtime (`tests/fake_nnapi.c`) and verify missing-symbol handling, output checks, and scripts.
+- **ASR Scoring Smoke:** Run `sh tests/asr-smoke.sh` to verify `scripts/score_asr.py` with exact and hypothesis test cases.
+- **Model Evaluation:**
+  ```sh
+  python3 scripts/score_asr.py reference.txt en244.txt medium-en.txt turbo.txt
+  ```
+  Test audio and transcripts should remain outside version control.

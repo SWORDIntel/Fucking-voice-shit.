@@ -1,5 +1,9 @@
 # Offline voice models on a 6 GB Pixel 6a
 
+This matrix evaluates candidate offline speech recognition models for deployment on the Pixel 6a (GS101 "bluejay", 6 GB RAM, running GrapheneOS).
+
+> **Implementation Note:** The current repository implements diagnostic NNAPI/Vulkan capability probes (`native/probe.c`, `app/src/main/java/org/swordintel/pixelprobe/MainActivity.java`) and scoring tooling (`scripts/score_asr.py`). It does not yet include an integrated ASR runtime or microphone capture (`AudioRecord`). Model evaluation follows the bounded roadmap in [README.md](../README.md): establishing a dependable GS101 Arm64 NEON CPU baseline via `whisper.cpp` (Milestone 2) before exploring any gated quantized encoder TPU subgraph (Milestone 3).
+
 **Best known for this use:** FUTO 1.3.7-family + EN244. **Best larger model to try first:** upstream whisper.cpp + quantized Whisper large-v3-turbo. **Best direct English-only comparison above EN244:** medium.en. These are recommendations, not scores from this handset.
 
 | Model | Size / language | Runtime to test | Why choose it, and what could go wrong |
@@ -22,6 +26,7 @@ Sources: [OpenAI model classes](https://github.com/openai/whisper#available-mode
 - **Quantization is not a new speech model.** Q5 reduces the storage footprint versus the larger representation but it can affect results and speed. Compare with the same input and decoding parameters. FUTO's ACFT support and custom-model packaging are separate compatibility constraints.
 - **Long input is not a bigger Whisper window.** Keep the recording alive independently of the inference window, and track duplicate or missing words at chunk joins. Keep the known-good short path for one-line messages. For GPU, test a build that exposes its actual backend and report CPU fallback honestly.
 - **Accuracy is local.** Vendor word-error scores are not a head-to-head for your microphone, speech or terminology. No Turbo, Parakeet or TPU claim is verified on your phone yet.
+- **TPU lowering constraints:** Whisper GGML weights used by `whisper.cpp` cannot be fed directly to NNAPI. If a TPU encoder subgraph is explored under Milestone 3, it requires starting from PyTorch/ONNX checkpoints, applying integer post-training quantization (PTQ) calibrated on speech Mel spectrograms, and exporting to TFLite or assembling NDK C models. Furthermore, speedup targets (such as 1.5×) serve as empirical evaluation heuristics for handset testing rather than existing measurements or requirements.
 
 ## Suggested acceptance test
 
