@@ -13,7 +13,7 @@ typedef struct ANeuralNetworksModel ANeuralNetworksModel;
 typedef struct ANeuralNetworksCompilation ANeuralNetworksCompilation;
 typedef struct ANeuralNetworksExecution ANeuralNetworksExecution;
 typedef struct { int32_t type; uint32_t dimensionCount; const uint32_t *dimensions; float scale; int32_t zeroPoint; } ANeuralNetworksOperandType;
-enum { ANEURALNETWORKS_ADD=0, ANEURALNETWORKS_INT32=1, ANEURALNETWORKS_TENSOR_QUANT8_ASYMM=5, ANEURALNETWORKS_FUSED_NONE=0 };
+enum { ANEURALNETWORKS_ADD=0, ANEURALNETWORKS_INT32=1, ANEURALNETWORKS_TENSOR_QUANT8_ASYMM=5, ANEURALNETWORKS_FUSED_NONE=0, ANEURALNETWORKS_TENSOR_FLOAT32=3, ANEURALNETWORKS_FULLY_CONNECTED=9 };
 #endif
 typedef ANeuralNetworksDevice Device;
 typedef ANeuralNetworksModel Model;
@@ -21,8 +21,8 @@ typedef ANeuralNetworksCompilation Compilation;
 typedef ANeuralNetworksExecution Execution;
 typedef ANeuralNetworksOperandType Operand;
 #define API(X) \
- X(int, getDeviceCount, (uint32_t *)) \
- X(int, getDevice, (uint32_t, Device **)) \
+ X(int, _getDeviceCount, (uint32_t *)) \
+ X(int, _getDevice, (uint32_t, Device **)) \
  X(int, Device_getName, (const Device *, const char **)) \
  X(int, Device_getType, (const Device *, int32_t *)) \
  X(int, Device_getFeatureLevel, (const Device *, int64_t *)) \
@@ -57,41 +57,85 @@ static void line(Report *r, const char *fmt, ...) {
     if (n > 0) r->used += (size_t)n < r->cap-r->used ? (size_t)n : r->cap-r->used;
 }
 
-static int try_add(const Api *p, Report *report, const Device *d) {
+enum ProbeKind { QUANT_ADD, FLOAT_ADD, FLOAT_FC };
+static int try_graph(const Api *p, Report *report, const Device *d, enum ProbeKind kind) {
+    const char *label = kind==QUANT_ADD ? "QUANT8 ADD" : kind==FLOAT_ADD ? "FP32 ADD" : "FP32 FULLY_CONNECTED";
     Model *m = NULL;
     Compilation *c = NULL;
     Execution *e = NULL;
     int rc = 0, passed = 0;
     const Device *only[] = {d};
-    const uint32_t dims[] = {1,2,2,1}, inputs[] = {0,1}, op[] = {0,1,2}, outputs[] = {3};
+    const uint32_t dims[] = {1,2,2,1}, add_inputs[] = {0,1}, add_op[] = {0,1,2}, add_outputs[] = {3};
+    const uint32_t fc_inputs[] = {0}, fc_op[] = {0,1,2,3}, fc_outputs[] = {4};
+    const uint32_t vector[] = {1,4}, weights_dim[] = {2,4}, bias_dim[] = {2}, result_dim[] = {1,2};
     const Operand q = {ANEURALNETWORKS_TENSOR_QUANT8_ASYMM,4,dims,0.5f,128};
+    const Operand f = {ANEURALNETWORKS_TENSOR_FLOAT32,4,dims,0,0};
     const Operand scalar = {ANEURALNETWORKS_INT32,0,NULL,0,0};
+    const Operand x = {ANEURALNETWORKS_TENSOR_FLOAT32,2,vector,0,0};
+    const Operand w = {ANEURALNETWORKS_TENSOR_FLOAT32,2,weights_dim,0,0};
+    const Operand bias_type = {ANEURALNETWORKS_TENSOR_FLOAT32,1,bias_dim,0,0};
+    const Operand y = {ANEURALNETWORKS_TENSOR_FLOAT32,2,result_dim,0,0};
     const int32_t activation = ANEURALNETWORKS_FUSED_NONE;
     const uint8_t a[] = {130,132,134,136}, b[] = {132,134,136,138}, expected[] = {134,138,142,146};
+    const float fa[] = {1,2,3,4}, fb[] = {2,3,4,5}, f_expected[] = {3,5,7,9};
+    const float weights[] = {1,2,3,4, 4,3,2,1}, bias[] = {1,-1}, fc_expected[] = {31,19};
     uint8_t actual[4] = {0};
+    float f_actual[4] = {0};
     bool supported = false;
-#define CHECK(fn, ...) do { rc=p->fn(__VA_ARGS__); if(rc) { line(report,"  " #fn " failed: NNAPI status %d\n",rc); goto done; } } while(0)
+#define CHECK(fn, ...) do { rc=p->fn(__VA_ARGS__); if(rc) { line(report,"  %s: " #fn " failed (NNAPI %d)\n",label,rc); goto done; } } while(0)
     CHECK(Model_create,&m);
-    CHECK(Model_addOperand,m,&q);
-    CHECK(Model_addOperand,m,&q);
-    CHECK(Model_addOperand,m,&scalar);
-    CHECK(Model_addOperand,m,&q);
-    CHECK(Model_setOperandValue,m,2,&activation,sizeof activation);
-    CHECK(Model_addOperation,m,ANEURALNETWORKS_ADD,3,op,1,outputs);
-    CHECK(Model_identifyInputsAndOutputs,m,2,inputs,1,outputs);
+    if (kind==FLOAT_FC) {
+        CHECK(Model_addOperand,m,&x);
+        CHECK(Model_addOperand,m,&w);
+        CHECK(Model_addOperand,m,&bias_type);
+        CHECK(Model_addOperand,m,&scalar);
+        CHECK(Model_addOperand,m,&y);
+        CHECK(Model_setOperandValue,m,1,weights,sizeof weights);
+        CHECK(Model_setOperandValue,m,2,bias,sizeof bias);
+        CHECK(Model_setOperandValue,m,3,&activation,sizeof activation);
+        CHECK(Model_addOperation,m,ANEURALNETWORKS_FULLY_CONNECTED,4,fc_op,1,fc_outputs);
+        CHECK(Model_identifyInputsAndOutputs,m,1,fc_inputs,1,fc_outputs);
+    } else {
+        const Operand *t = kind==QUANT_ADD ? &q : &f;
+        CHECK(Model_addOperand,m,t);
+        CHECK(Model_addOperand,m,t);
+        CHECK(Model_addOperand,m,&scalar);
+        CHECK(Model_addOperand,m,t);
+        CHECK(Model_setOperandValue,m,2,&activation,sizeof activation);
+        CHECK(Model_addOperation,m,ANEURALNETWORKS_ADD,3,add_op,1,add_outputs);
+        CHECK(Model_identifyInputsAndOutputs,m,2,add_inputs,1,add_outputs);
+    }
     CHECK(Model_finish,m);
     CHECK(Model_getSupportedOperationsForDevices,m,only,1,&supported);
-    if (!supported) { line(report,"  Quantized ADD: unsupported by this driver.\n"); goto done; }
+    if (!supported) { line(report,"  %s: unsupported by this driver.\n",label); goto done; }
     CHECK(Compilation_createForDevices,m,only,1,&c);
     CHECK(Compilation_finish,c);
     CHECK(Execution_create,c,&e);
-    CHECK(Execution_setInput,e,0,NULL,a,sizeof a);
-    CHECK(Execution_setInput,e,1,NULL,b,sizeof b);
-    CHECK(Execution_setOutput,e,0,NULL,actual,sizeof actual);
+    if (kind==QUANT_ADD) {
+        CHECK(Execution_setInput,e,0,NULL,a,sizeof a);
+        CHECK(Execution_setInput,e,1,NULL,b,sizeof b);
+        CHECK(Execution_setOutput,e,0,NULL,actual,sizeof actual);
+    } else {
+        CHECK(Execution_setInput,e,0,NULL,fa,sizeof fa);
+        if (kind==FLOAT_ADD) { CHECK(Execution_setInput,e,1,NULL,fb,sizeof fb); }
+        CHECK(Execution_setOutput,e,0,NULL,f_actual,kind==FLOAT_ADD ? sizeof f_actual : sizeof fc_expected);
+    }
     CHECK(Execution_compute,e);
-    passed = memcmp(actual,expected,sizeof actual)==0;
-    line(report,"  Exclusive-device quantized ADD: %s [%u, %u, %u, %u]\n",
-         passed ? "PASS" : "WRONG RESULT",actual[0],actual[1],actual[2],actual[3]);
+    if (kind==QUANT_ADD) {
+        passed = memcmp(actual,expected,sizeof actual)==0;
+        line(report,"  %s: %s [%u, %u, %u, %u]\n",label,passed?"PASS":"WRONG RESULT",actual[0],actual[1],actual[2],actual[3]);
+    } else {
+        const float *expect = kind==FLOAT_ADD ? f_expected : fc_expected;
+        int n = kind==FLOAT_ADD ? 4 : 2;
+        passed=1;
+        line(report,"  %s output:",label);
+        for (int i=0;i<n;i++) {
+            float diff = f_actual[i]-expect[i];
+            if (!(diff>=-0.01f && diff<=0.01f)) passed=0;
+            line(report," %g",(double)f_actual[i]);
+        }
+        line(report," (%s)\n",passed?"PASS":"WRONG RESULT");
+    }
 done:
     if (e) p->Execution_free(e);
     if (c) p->Compilation_free(c);
@@ -115,7 +159,7 @@ static int probe(char *out, size_t capacity) {
     API(LOAD)
 #undef LOAD
     uint32_t count = 0;
-    const int rc = api.getDeviceCount(&count);
+    const int rc = api._getDeviceCount(&count);
     if (rc) { line(&r,"Device enumeration failed: NNAPI status %d\n",rc); goto done; }
     line(&r,"NNAPI devices visible to this process: %u\n",count);
     unsigned pass_accel = 0;
@@ -124,17 +168,19 @@ static int probe(char *out, size_t capacity) {
         const char *name = NULL;
         int32_t type = -1;
         int64_t feature = -1;
-        int device_rc = api.getDevice(i,&d);
+        int device_rc = api._getDevice(i,&d);
         if (device_rc || !d) { line(&r,"[%u] Device lookup failed (status %d)\n",i,device_rc); continue; }
         api.Device_getName(d,&name);
         api.Device_getType(d,&type);
         api.Device_getFeatureLevel(d,&feature);
         const char *kind = type==2 ? "CPU" : type==3 ? "GPU" : type==4 ? "accelerator" : "other/unknown";
         line(&r,"[%u] %s: %s (%d), feature level %lld\n",i,name?name:"unknown",kind,type,(long long)feature);
-        if (try_add(&api,&r,d) && type==4) pass_accel++;
+        int any=0;
+        for (int k=QUANT_ADD;k<=FLOAT_FC;k++) any |= try_graph(&api,&r,d,(enum ProbeKind)k);
+        if (any && type==4) pass_accel++;
     }
-    line(&r,"\nAccelerator-class devices passing exclusive ADD: %u\n",pass_accel);
-    line(&r,"A PASS tests one operation through the named driver, not Whisper support or physical TPU utilization.\n");
+    line(&r,"\nAccelerator-class devices passing at least one exclusive test: %u\n",pass_accel);
+    line(&r,"A PASS tests only that graph through the named driver, not Whisper support or physical TPU utilization.\n");
     status = 0;
 done:
     dlclose(lib);
@@ -143,10 +189,13 @@ done:
 
 #ifdef PROBE_JNI
 #include <jni.h>
+#include "vulkan_probe.inc"
 JNIEXPORT jstring JNICALL Java_org_swordintel_pixelprobe_MainActivity_runProbe(JNIEnv *env, jclass cls) {
     (void)cls;
     char report[8192]={0};
     probe(report,sizeof report);
+    Report r={report,sizeof report,strlen(report)};
+    vulkan_report(&r);
     return (*env)->NewStringUTF(env,report);
 }
 #else

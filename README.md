@@ -1,6 +1,8 @@
 # Pixel NNAPI Probe
 
-Read-only, offline capability probe for normal Android app processes. No root, microphone, network, model download, or vendor-private APIs. Lists NNAPI devices and tries one fixed quantized ADD, compiling separately for each listed device with no other device in the selection list.
+Read-only, offline capability probe for normal Android app processes. No root, microphone, network, model download, or vendor-private APIs. Lists NNAPI devices and tries three fixed graphs (quantized ADD, float ADD, and float fully connected), compiling separately for each listed device with no other device in the selection list.
+
+[Pixel 6a hardware and backend guide](docs/PIXEL_6A.md)
 
 ## Quick run on the Pixel in Termux
 
@@ -10,6 +12,7 @@ Copy this directory into your Termux home or clone your new repository there:
 pkg install clang
 clang -std=c11 -O2 -Wall -Wextra -Werror native/probe.c -ldl -o nnapi-probe
 ./nnapi-probe
+sh scripts/inventory.sh
 ```
 
 If your Termux toolchain lacks the NDK NNAPI header, the local ABI declarations are also usable:
@@ -27,14 +30,14 @@ gradle :app:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Open **Pixel NNAPI Probe** and copy the selectable report. Compare this result with Termux: the two app packages can see different things on a particular OS build. The v0.1 APK configuration targets arm64 Android 10 or later.
+Open **Pixel NNAPI Probe** and copy the selectable report. The APK also queries actual Vulkan devices and compute queue families through the Vulkan loader; it does not dispatch a GPU shader. Compare this result with Termux: the two app packages can see different things on a particular OS build. The v0.1 APK configuration targets arm64 Android 10 or later.
 
 ## Reading the result
 
 - `nnapi-reference` is CPU. A CPU PASS does not show TPU availability.
 - Look for a Google TPU driver, historically `google-edgetpu`. Its name and type may differ by OS version. Listing it only proves visibility.
-- An exclusive-device ADD PASS on that driver means the named driver accepted, compiled and returned the right output with no NNAPI CPU fallback. It is not proof the driver ran physical TPU kernels, supports Whisper, or is faster.
-- An unsupported ADD or failed execution does not prove all hardware workloads are unsupported. Report the exact device and error rather than guessing.
+- An exclusive-device graph PASS on that driver means the named driver accepted, compiled and returned the right output with no NNAPI CPU fallback. It is not proof the driver ran physical TPU kernels, supports Whisper, or is faster.
+- An unsupported graph or failed execution does not prove all hardware workloads are unsupported. Report the exact device and error rather than guessing.
 - NNAPI is deprecated. This repo probes it, it does not depend on it for production transcription.
 
 Official reference: https://developer.android.com/ndk/guides/neuralnetworks/#device-assignment
