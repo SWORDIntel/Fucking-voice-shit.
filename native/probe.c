@@ -7,7 +7,7 @@
 #include <stdarg.h>
 #include <time.h>
 #if defined(__ANDROID__) && !defined(PROBE_LOCAL_ABI)
-#include <NeuralNetworks.h>
+#include <android/NeuralNetworks.h>
 #else
 /* Offline host smoke-test ABI; Android builds use the actual NDK header. */
 typedef struct ANeuralNetworksDevice ANeuralNetworksDevice;
