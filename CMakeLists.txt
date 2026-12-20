@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(pixel_nnapi_probe C)
+add_library(pixelprobe SHARED native/probe.c)
+target_compile_features(pixelprobe PRIVATE c_std_11)
+target_compile_definitions(pixelprobe PRIVATE PROBE_JNI)
+target_compile_options(pixelprobe PRIVATE -Wall -Wextra)
+target_link_libraries(pixelprobe PRIVATE dl)
