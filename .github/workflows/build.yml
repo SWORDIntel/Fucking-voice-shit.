@@ -24,6 +24,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+      - name: Provision Android SDK command-line tools
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: ''
+      - run: command -v sdkmanager && sdkmanager --version
       - run: sdkmanager --install 'platforms;android-35' 'ndk;27.2.12479018' 'cmake;3.22.1'
       - run: sh scripts/build-android.sh
       - uses: actions/upload-artifact@v4
