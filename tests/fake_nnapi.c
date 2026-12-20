@@ -35,3 +35,5 @@ int ANeuralNetworksExecution_compute(State *s){
     if(s->size!=len||!s->out)return 4;
     memcpy(s->out,data,len);return 0;
 }
+int ANeuralNetworksExecution_setMeasureTiming(State *s,bool enabled){(void)s;return enabled?0:4;}
+int ANeuralNetworksExecution_getDuration(const State *s,int32_t code,uint64_t *out){(void)s;*out=code==0?123:456;return 0;}

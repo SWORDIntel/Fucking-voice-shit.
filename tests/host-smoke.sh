@@ -18,5 +18,6 @@ grep -F 'QUANT8 ADD: PASS [134, 138, 142, 146]' "$tmp/report"
 grep -F 'FP32 ADD output: 3 5 7 9 (PASS)' "$tmp/report"
 grep -F 'FP32 FULLY_CONNECTED output: 31 19 (PASS)' "$tmp/report"
 grep -F 'Accelerator-class devices passing at least one exclusive test: 1' "$tmp/report"
+grep -F 'Driver-reported ON_HARDWARE: 123 ns.' "$tmp/report"
 sh -n scripts/inventory.sh
 printf 'Host smoke passed (no device or vendor-driver validation).\n'

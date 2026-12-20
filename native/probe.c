@@ -1,9 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <dlfcn.h>
 #include <stdarg.h>
+#include <time.h>
 #if defined(__ANDROID__) && !defined(PROBE_LOCAL_ABI)
 #include <NeuralNetworks.h>
 #else
@@ -44,7 +46,12 @@ typedef ANeuralNetworksOperandType Operand;
  X(void, Execution_free, (Execution *))
 
 #define DECL(ret, name, args) ret (*name) args;
-typedef struct { API(DECL) } Api;
+typedef struct {
+    API(DECL)
+    int (*measure_timing)(Execution *, bool);
+    int (*get_duration)(const Execution *, int32_t, uint64_t *);
+    int (*get_version)(const Device *, const char **);
+} Api;
 #undef DECL
 
 typedef struct { char *text; size_t cap; size_t used; } Report;
@@ -55,6 +62,12 @@ static void line(Report *r, const char *fmt, ...) {
     int n = vsnprintf(r->text + r->used, r->cap - r->used, fmt, v);
     va_end(v);
     if (n > 0) r->used += (size_t)n < r->cap-r->used ? (size_t)n : r->cap-r->used;
+}
+
+static uint64_t wall_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    return (uint64_t)t.tv_sec*UINT64_C(1000000000)+(uint64_t)t.tv_nsec;
 }
 
 enum ProbeKind { QUANT_ADD, FLOAT_ADD, FLOAT_FC };
@@ -108,8 +121,10 @@ static int try_graph(const Api *p, Report *report, const Device *d, enum ProbeKi
     CHECK(Model_finish,m);
     CHECK(Model_getSupportedOperationsForDevices,m,only,1,&supported);
     if (!supported) { line(report,"  %s: unsupported by this driver.\n",label); goto done; }
+    const uint64_t compile_start=wall_ns();
     CHECK(Compilation_createForDevices,m,only,1,&c);
     CHECK(Compilation_finish,c);
+    const uint64_t compile_end=wall_ns();
     CHECK(Execution_create,c,&e);
     if (kind==QUANT_ADD) {
         CHECK(Execution_setInput,e,0,NULL,a,sizeof a);
@@ -120,7 +135,10 @@ static int try_graph(const Api *p, Report *report, const Device *d, enum ProbeKi
         if (kind==FLOAT_ADD) { CHECK(Execution_setInput,e,1,NULL,fb,sizeof fb); }
         CHECK(Execution_setOutput,e,0,NULL,f_actual,kind==FLOAT_ADD ? sizeof f_actual : sizeof fc_expected);
     }
+    const bool timing_enabled=p->measure_timing && p->get_duration && p->measure_timing(e,true)==0;
+    const uint64_t execution_start=wall_ns();
     CHECK(Execution_compute,e);
+    const uint64_t execution_end=wall_ns();
     if (kind==QUANT_ADD) {
         passed = memcmp(actual,expected,sizeof actual)==0;
         line(report,"  %s: %s [%u, %u, %u, %u]\n",label,passed?"PASS":"WRONG RESULT",actual[0],actual[1],actual[2],actual[3]);
@@ -136,6 +154,19 @@ static int try_graph(const Api *p, Report *report, const Device *d, enum ProbeKi
         }
         line(report," (%s)\n",passed?"PASS":"WRONG RESULT");
     }
+    if (compile_start && execution_start && compile_end>=compile_start && execution_end>=execution_start) {
+        line(report,"    Setup/compile %.3f ms; one synchronous execution %.3f ms (wall).\n",
+             (double)(compile_end-compile_start)/1e6,(double)(execution_end-execution_start)/1e6);
+    }
+    uint64_t hardware=UINT64_MAX, driver=UINT64_MAX;
+    if (timing_enabled) {
+        /* Android NDK DurationCode: 0=ON_HARDWARE, 1=IN_DRIVER. */
+        if (p->get_duration(e,0,&hardware)!=0) hardware=UINT64_MAX;
+        if (p->get_duration(e,1,&driver)!=0) driver=UINT64_MAX;
+    }
+    if (hardware!=UINT64_MAX && hardware>0) line(report,"    Driver-reported ON_HARDWARE: %llu ns.\n",(unsigned long long)hardware);
+    else line(report,"    Driver-reported ON_HARDWARE: unavailable.\n");
+    if (driver!=UINT64_MAX && driver>0) line(report,"    Driver-reported IN_DRIVER: %llu ns.\n",(unsigned long long)driver);
 done:
     if (e) p->Execution_free(e);
     if (c) p->Compilation_free(c);
@@ -158,6 +189,15 @@ static int probe(char *out, size_t capacity) {
 } while(0);
     API(LOAD)
 #undef LOAD
+#define OPTIONAL(member, symbol_name) do { \
+    void *symbol = dlsym(lib,symbol_name); \
+    _Static_assert(sizeof symbol == sizeof api.member,"unsupported function pointer ABI"); \
+    if (symbol) memcpy(&api.member,&symbol,sizeof symbol); \
+} while(0)
+    OPTIONAL(measure_timing,"ANeuralNetworksExecution_setMeasureTiming");
+    OPTIONAL(get_duration,"ANeuralNetworksExecution_getDuration");
+    OPTIONAL(get_version,"ANeuralNetworksDevice_getVersion");
+#undef OPTIONAL
     uint32_t count = 0;
     const int rc = api._getDeviceCount(&count);
     if (rc) { line(&r,"Device enumeration failed: NNAPI status %d\n",rc); goto done; }
@@ -175,6 +215,8 @@ static int probe(char *out, size_t capacity) {
         api.Device_getFeatureLevel(d,&feature);
         const char *kind = type==2 ? "CPU" : type==3 ? "GPU" : type==4 ? "accelerator" : "other/unknown";
         line(&r,"[%u] %s: %s (%d), feature level %lld\n",i,name?name:"unknown",kind,type,(long long)feature);
+        const char *version=NULL;
+        if (api.get_version && !api.get_version(d,&version) && version) line(&r,"  Driver version: %s\n",version);
         int any=0;
         for (int k=QUANT_ADD;k<=FLOAT_FC;k++) any |= try_graph(&api,&r,d,(enum ProbeKind)k);
         if (any && type==4) pass_accel++;
