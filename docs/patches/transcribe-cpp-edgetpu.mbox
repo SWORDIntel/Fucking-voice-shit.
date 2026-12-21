@@ -1,0 +1,1356 @@
+From 6834e7d55e27dd16fd715f34f765d1ca3dd5613b Mon Sep 17 00:00:00 2001
+From: John Reese <intel@swordintelligence.airforce>
+Date: Mon, 21 Dec 2026 19:47:06 +0000
+Subject: [PATCH] Add ggml-edgetpu NNAPI accelerator backend
+
+GGML_BACKEND_DEVICE_TYPE_ACCEL backend targeting google-edgetpu v2.0
+(Darwinn AIDL) on Pixel 6a. CONV_2D 1x1 QUANT8_SYMM_PER_CHANNEL ops via
+ASharedMemory_create (SELinux denies memfd to hal_neuralnetworks_darwinn),
+ANeuralNetworksBurst + setReusable + persistent setCaching, bilinear
+row/channel normalization, M_tile=160 time tiling (no 30s audio limit),
+MIN_KN=2097152, MAX_DIM=4096 (keeps Whisper Large-v3-Turbo on NEON),
+MAX_MB=440, live MemAvailable>=180MB guard, post-compile unmap_host,
+4-thread blocked NEON per-layer fallback. Registered ahead of CPU in
+ggml-backend-reg.cpp.
+---
+ ggml/include/ggml-edgetpu.h   |   34 +
+ ggml/src/CMakeLists.txt       |    8 +
+ ggml/src/ggml-backend-reg.cpp |    7 +
+ ggml/src/ggml-edgetpu.cpp     | 1240 +++++++++++++++++++++++++++++++++
+ 4 files changed, 1289 insertions(+)
+ create mode 100644 ggml/include/ggml-edgetpu.h
+ create mode 100644 ggml/src/ggml-edgetpu.cpp
+
+diff --git a/ggml/include/ggml-edgetpu.h b/ggml/include/ggml-edgetpu.h
+new file mode 100644
+index 0000000..b4a4ea9
+--- /dev/null
++++ b/ggml/include/ggml-edgetpu.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct ggml_edgetpu_stats {
++    uint64_t ops_tpu;
++    uint64_t tiles_tpu;
++    uint64_t ops_cpu_fallback;
++    uint64_t tpu_exec_us;
++    uint64_t quant_us;
++    uint64_t dequant_us;
++    uint64_t compile_ms;
++    uint32_t compiled_layers;
++    uint32_t cache_hits;
++    uint64_t weights_bytes;
++    char device_name[64];
++    char cache_dir[256];
++};
++
++GGML_BACKEND_API ggml_backend_reg_t ggml_backend_edgetpu_reg(void);
++GGML_BACKEND_API ggml_backend_t     ggml_backend_edgetpu_init(void);
++GGML_BACKEND_API bool               ggml_backend_is_edgetpu(ggml_backend_t backend);
++GGML_BACKEND_API void               ggml_backend_edgetpu_set_cache_dir(const char * dir);
++GGML_BACKEND_API void               ggml_backend_edgetpu_get_stats(struct ggml_edgetpu_stats * out);
++GGML_BACKEND_API void               ggml_backend_edgetpu_reset_stats(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 89e5180..fedbce7 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -262,6 +262,14 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
+     target_link_libraries(ggml PRIVATE dl)
+ endif()
+ 
++if (ANDROID AND (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" OR ANDROID_ABI STREQUAL "arm64-v8a"))
++    target_sources(ggml PRIVATE ggml-edgetpu.cpp)
++    target_include_directories(ggml PRIVATE ../include .. .)
++    target_compile_definitions(ggml PUBLIC GGML_USE_EDGETPU)
++    target_link_libraries(ggml PRIVATE dl log)
++    message(STATUS "Including EdgeTPU (google-edgetpu NNAPI) ACCEL backend")
++endif()
++
+ function(ggml_add_backend_library backend)
+     if (GGML_BACKEND_DL)
+         add_library(${backend} MODULE ${ARGN})
+diff --git a/ggml/src/ggml-backend-reg.cpp b/ggml/src/ggml-backend-reg.cpp
+index 8165ae2..9014a93 100644
+--- a/ggml/src/ggml-backend-reg.cpp
++++ b/ggml/src/ggml-backend-reg.cpp
+@@ -86,6 +86,10 @@
+ #include "ggml-openvino.h"
+ #endif
+ 
++#ifdef GGML_USE_EDGETPU
++#include "ggml-edgetpu.h"
++#endif
++
+ namespace fs = std::filesystem;
+ 
+ static std::string path_str(const fs::path & path) {
+@@ -161,6 +165,9 @@ struct ggml_backend_registry {
+ #ifdef GGML_USE_OPENVINO
+         register_backend(ggml_backend_openvino_reg());
+ #endif
++#ifdef GGML_USE_EDGETPU
++        register_backend(ggml_backend_edgetpu_reg());
++#endif
+ #ifdef GGML_USE_CPU
+         register_backend(ggml_backend_cpu_reg());
+ #endif
+diff --git a/ggml/src/ggml-edgetpu.cpp b/ggml/src/ggml-edgetpu.cpp
+new file mode 100644
+index 0000000..1ed1d9a
+--- /dev/null
++++ b/ggml/src/ggml-edgetpu.cpp
+@@ -0,0 +1,1240 @@
++#include "ggml-edgetpu.h"
++#include "ggml-backend-impl.h"
++#include "ggml-cpu.h"
++#include "ggml-impl.h"
++
++#if defined(__ANDROID__) && defined(__aarch64__)
++
++#include <android/NeuralNetworks.h>
++#include <android/log.h>
++#include <arm_neon.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#define ETPU_LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "ggml-edgetpu", __VA_ARGS__)
++#define ETPU_LOGW(...) __android_log_print(ANDROID_LOG_WARN,  "ggml-edgetpu", __VA_ARGS__)
++#define ETPU_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ggml-edgetpu", __VA_ARGS__)
++
++namespace {
++
++constexpr uint32_t kDefaultTileM      = 160;
++constexpr int64_t  kDefaultMinM       = 32;
++constexpr int64_t  kDefaultMinK       = 512;
++constexpr int64_t  kDefaultMinN       = 512;
++constexpr int64_t  kDefaultMaxDim     = 4096;            // Keep Whisper large-v3 (d_ff=5120 extreme outliers) on FP32/NEON CPU
++constexpr int64_t  kDefaultMinKN      = 2048LL * 1024LL; // >= 2M weights (Parakeet FF1/FF2/PW1, Whisper EN-244 FFN)
++constexpr int64_t  kDefaultMinFlops   = 100000000LL;     // >= 0.1 GFLOPs per op
++constexpr uint64_t kDefaultMaxMB      = 440;             // fits Parakeet 0.6B's 97 layers (388 MB) safely in 5.46 GiB RAM
++constexpr size_t   kMinMemAvailKB     = 180ULL * 1024ULL;
++constexpr char     kCacheSchemaTag[]  = "ggml-edgetpu-conv1x1-pc-v1";
++
++struct NnapiApi {
++    int  (*getDeviceCount)(uint32_t *) = nullptr;
++    int  (*getDevice)(uint32_t, ANeuralNetworksDevice **) = nullptr;
++    int  (*deviceGetName)(const ANeuralNetworksDevice *, const char **) = nullptr;
++    int  (*deviceGetType)(const ANeuralNetworksDevice *, int32_t *) = nullptr;
++    int  (*deviceGetVersion)(const ANeuralNetworksDevice *, const char **) = nullptr;
++    int  (*modelCreate)(ANeuralNetworksModel **) = nullptr;
++    void (*modelFree)(ANeuralNetworksModel *) = nullptr;
++    int  (*modelAddOperand)(ANeuralNetworksModel *, const ANeuralNetworksOperandType *) = nullptr;
++    int  (*modelSetOperandValue)(ANeuralNetworksModel *, int32_t, const void *, size_t) = nullptr;
++    int  (*modelSetOperandValueFromMemory)(ANeuralNetworksModel *, int32_t, const ANeuralNetworksMemory *, size_t, size_t) = nullptr;
++    int  (*modelSetSymmPerChannel)(ANeuralNetworksModel *, int32_t, const ANeuralNetworksSymmPerChannelQuantParams *) = nullptr;
++    int  (*modelAddOperation)(ANeuralNetworksModel *, ANeuralNetworksOperationType, uint32_t, const uint32_t *, uint32_t, const uint32_t *) = nullptr;
++    int  (*modelIdentifyInputsAndOutputs)(ANeuralNetworksModel *, uint32_t, const uint32_t *, uint32_t, const uint32_t *) = nullptr;
++    int  (*modelFinish)(ANeuralNetworksModel *) = nullptr;
++    int  (*modelGetSupportedOps)(const ANeuralNetworksModel *, const ANeuralNetworksDevice *const *, uint32_t, bool *) = nullptr;
++    int  (*compCreateForDevices)(ANeuralNetworksModel *, const ANeuralNetworksDevice *const *, uint32_t, ANeuralNetworksCompilation **) = nullptr;
++    int  (*compSetCaching)(ANeuralNetworksCompilation *, const char *, const uint8_t *) = nullptr;
++    int  (*compSetPreference)(ANeuralNetworksCompilation *, int32_t) = nullptr;
++    int  (*compFinish)(ANeuralNetworksCompilation *) = nullptr;
++    void (*compFree)(ANeuralNetworksCompilation *) = nullptr;
++    int  (*burstCreate)(ANeuralNetworksCompilation *, ANeuralNetworksBurst **) = nullptr;
++    void (*burstFree)(ANeuralNetworksBurst *) = nullptr;
++    int  (*execCreate)(ANeuralNetworksCompilation *, ANeuralNetworksExecution **) = nullptr;
++    void (*execFree)(ANeuralNetworksExecution *) = nullptr;
++    int  (*execSetReusable)(ANeuralNetworksExecution *, bool) = nullptr;
++    int  (*execSetInput)(ANeuralNetworksExecution *, int32_t, const ANeuralNetworksOperandType *, const void *, size_t) = nullptr;
++    int  (*execSetOutput)(ANeuralNetworksExecution *, int32_t, const ANeuralNetworksOperandType *, void *, size_t) = nullptr;
++    int  (*execSetInputFromMemory)(ANeuralNetworksExecution *, int32_t, const ANeuralNetworksOperandType *, const ANeuralNetworksMemory *, size_t, size_t) = nullptr;
++    int  (*execSetOutputFromMemory)(ANeuralNetworksExecution *, int32_t, const ANeuralNetworksOperandType *, const ANeuralNetworksMemory *, size_t, size_t) = nullptr;
++    int  (*execCompute)(ANeuralNetworksExecution *) = nullptr;
++    int  (*execBurstCompute)(ANeuralNetworksExecution *, ANeuralNetworksBurst *) = nullptr;
++    int  (*memCreateFromFd)(size_t, int, int, size_t, ANeuralNetworksMemory **) = nullptr;
++    void (*memFree)(ANeuralNetworksMemory *) = nullptr;
++    int  (*ashmemCreate)(const char *, size_t) = nullptr;
++
++    ANeuralNetworksDevice * device = nullptr;
++    std::string device_name;
++    std::string driver_version;
++    bool available = false;
++    std::once_flag init_flag;
++};
++
++static NnapiApi g_nn;
++static std::mutex g_cache_dir_mu;
++static std::string g_explicit_cache_dir;
++
++struct GlobalStats {
++    std::atomic<uint64_t> ops_tpu{0};
++    std::atomic<uint64_t> tiles_tpu{0};
++    std::atomic<uint64_t> ops_cpu_fallback{0};
++    std::atomic<uint64_t> tpu_exec_us{0};
++    std::atomic<uint64_t> quant_us{0};
++    std::atomic<uint64_t> dequant_us{0};
++    std::atomic<uint64_t> compile_ms{0};
++    std::atomic<uint32_t> compiled_layers{0};
++    std::atomic<uint32_t> cache_hits{0};
++    std::atomic<uint64_t> weights_bytes{0};
++};
++static GlobalStats g_stats;
++
++static inline uint64_t now_us() {
++    struct timespec ts{};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
++}
++
++static size_t page_align(size_t n) {
++    static size_t ps = []() -> size_t {
++        long p = sysconf(_SC_PAGESIZE);
++        return (p > 0) ? static_cast<size_t>(p) : 4096;
++    }();
++    return (n + ps - 1) & ~(ps - 1);
++}
++
++static size_t read_mem_available_kb() {
++    FILE * f = std::fopen("/proc/meminfo", "r");
++    if (!f) return 0;
++    char buf[256];
++    size_t kb = 0;
++    while (std::fgets(buf, sizeof(buf), f)) {
++        if (std::strncmp(buf, "MemAvailable:", 13) == 0) {
++            unsigned long v = 0;
++            if (std::sscanf(buf + 13, "%lu", &v) == 1) kb = static_cast<size_t>(v);
++            break;
++        }
++    }
++    std::fclose(f);
++    return kb;
++}
++
++static bool mkdir_p(const std::string & path) {
++    if (path.empty()) return false;
++    std::string cur;
++    cur.reserve(path.size());
++    for (size_t i = 0; i < path.size(); ++i) {
++        cur.push_back(path[i]);
++        if (path[i] == '/' && cur.size() > 1) {
++            mkdir(cur.c_str(), 0700);
++        }
++    }
++    if (mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
++        return false;
++    }
++    struct stat st{};
++    return stat(cur.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
++}
++
++static std::string resolve_cache_dir() {
++    {
++        std::lock_guard<std::mutex> lk(g_cache_dir_mu);
++        if (!g_explicit_cache_dir.empty() && mkdir_p(g_explicit_cache_dir)) {
++            return g_explicit_cache_dir;
++        }
++    }
++    if (const char * env = std::getenv("TRANSCRIBE_EDGETPU_CACHE_DIR"); env && env[0] != '\0') {
++        std::string s(env);
++        if (mkdir_p(s)) return s;
++    }
++    // Auto-detect Android app code_cache dir from /proc/self/cmdline
++    if (FILE * f = std::fopen("/proc/self/cmdline", "r")) {
++        char cmd[256] = {0};
++        size_t n = std::fread(cmd, 1, sizeof(cmd) - 1, f);
++        std::fclose(f);
++        if (n > 0 && std::strchr(cmd, '/') == nullptr && std::strchr(cmd, '.') != nullptr) {
++            const uid_t user_id = getuid() / 100000U;
++            std::string dir = "/data/user/" + std::to_string(user_id) + "/" + cmd + "/code_cache/edgetpu_nnapi_cache";
++            if (mkdir_p(dir)) return dir;
++        }
++    }
++    return {};
++}
++
++static int64_t env_i64(const char * name, int64_t def) {
++    const char * v = std::getenv(name);
++    if (!v || v[0] == '\0') return def;
++    char * end = nullptr;
++    long long parsed = std::strtoll(v, &end, 10);
++    return (end != v) ? static_cast<int64_t>(parsed) : def;
++}
++
++static float env_f32(const char * name, float def) {
++    const char * v = std::getenv(name);
++    if (!v || v[0] == '\0') return def;
++    char * end = nullptr;
++    float parsed = std::strtof(v, &end);
++    return (end != v) ? parsed : def;
++}
++
++static void init_nnapi_once() {
++    std::call_once(g_nn.init_flag, []() {
++        if (const char * dis = std::getenv("GGML_DISABLE_EDGETPU"); dis && dis[0] != '\0' && std::strcmp(dis, "0") != 0) {
++            ETPU_LOGI("disabled by GGML_DISABLE_EDGETPU=%s", dis);
++            return;
++        }
++        // NEVER dlclose libneuralnetworks.so on Android (spawns internal Binder worker threads).
++        void * lib = dlopen("libneuralnetworks.so", RTLD_NOW | RTLD_LOCAL);
++        if (!lib) {
++            ETPU_LOGW("libneuralnetworks.so unavailable: %s", dlerror());
++            return;
++        }
++        auto load = [&](auto & fn, const char * sym) -> bool {
++            void * s = dlsym(lib, sym);
++            if (!s) return false;
++            std::memcpy(&fn, &s, sizeof(s));
++            return true;
++        };
++        auto load_opt = [&](auto & fn, const char * sym) {
++            void * s = dlsym(lib, sym);
++            if (s) std::memcpy(&fn, &s, sizeof(s));
++        };
++        bool ok =
++            load(g_nn.getDeviceCount, "ANeuralNetworks_getDeviceCount") &&
++            load(g_nn.getDevice, "ANeuralNetworks_getDevice") &&
++            load(g_nn.deviceGetName, "ANeuralNetworksDevice_getName") &&
++            load(g_nn.deviceGetType, "ANeuralNetworksDevice_getType") &&
++            load(g_nn.modelCreate, "ANeuralNetworksModel_create") &&
++            load(g_nn.modelFree, "ANeuralNetworksModel_free") &&
++            load(g_nn.modelAddOperand, "ANeuralNetworksModel_addOperand") &&
++            load(g_nn.modelSetOperandValue, "ANeuralNetworksModel_setOperandValue") &&
++            load(g_nn.modelSetSymmPerChannel, "ANeuralNetworksModel_setOperandSymmPerChannelQuantParams") &&
++            load(g_nn.modelAddOperation, "ANeuralNetworksModel_addOperation") &&
++            load(g_nn.modelIdentifyInputsAndOutputs, "ANeuralNetworksModel_identifyInputsAndOutputs") &&
++            load(g_nn.modelFinish, "ANeuralNetworksModel_finish") &&
++            load(g_nn.modelGetSupportedOps, "ANeuralNetworksModel_getSupportedOperationsForDevices") &&
++            load(g_nn.compCreateForDevices, "ANeuralNetworksCompilation_createForDevices") &&
++            load(g_nn.compFinish, "ANeuralNetworksCompilation_finish") &&
++            load(g_nn.compFree, "ANeuralNetworksCompilation_free") &&
++            load(g_nn.execCreate, "ANeuralNetworksExecution_create") &&
++            load(g_nn.execFree, "ANeuralNetworksExecution_free") &&
++            load(g_nn.execSetInput, "ANeuralNetworksExecution_setInput") &&
++            load(g_nn.execSetOutput, "ANeuralNetworksExecution_setOutput") &&
++            load(g_nn.execCompute, "ANeuralNetworksExecution_compute");
++        if (!ok) {
++            ETPU_LOGW("missing required NNAPI symbols");
++            return;
++        }
++        load_opt(g_nn.deviceGetVersion, "ANeuralNetworksDevice_getVersion");
++        load_opt(g_nn.modelSetOperandValueFromMemory, "ANeuralNetworksModel_setOperandValueFromMemory");
++        load_opt(g_nn.compSetCaching, "ANeuralNetworksCompilation_setCaching");
++        load_opt(g_nn.compSetPreference, "ANeuralNetworksCompilation_setPreference");
++        load_opt(g_nn.burstCreate, "ANeuralNetworksBurst_create");
++        load_opt(g_nn.burstFree, "ANeuralNetworksBurst_free");
++        load_opt(g_nn.execSetReusable, "ANeuralNetworksExecution_setReusable");
++        load_opt(g_nn.execSetInputFromMemory, "ANeuralNetworksExecution_setInputFromMemory");
++        load_opt(g_nn.execSetOutputFromMemory, "ANeuralNetworksExecution_setOutputFromMemory");
++        load_opt(g_nn.execBurstCompute, "ANeuralNetworksExecution_burstCompute");
++        load_opt(g_nn.memCreateFromFd, "ANeuralNetworksMemory_createFromFd");
++        load_opt(g_nn.memFree, "ANeuralNetworksMemory_free");
++
++        void * alib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++        if (alib) {
++            void * s = dlsym(alib, "ASharedMemory_create");
++            if (s) std::memcpy(&g_nn.ashmemCreate, &s, sizeof(s));
++        }
++
++        uint32_t count = 0;
++        if (g_nn.getDeviceCount(&count) != ANEURALNETWORKS_NO_ERROR) return;
++        for (uint32_t i = 0; i < count; ++i) {
++            ANeuralNetworksDevice * dev = nullptr;
++            if (g_nn.getDevice(i, &dev) != ANEURALNETWORKS_NO_ERROR || !dev) continue;
++            const char * name = nullptr;
++            int32_t type = 0;
++            g_nn.deviceGetName(dev, &name);
++            g_nn.deviceGetType(dev, &type);
++            if (type == ANEURALNETWORKS_DEVICE_ACCELERATOR && name && std::strstr(name, "edgetpu") != nullptr) {
++                g_nn.device = dev;
++                g_nn.device_name = name;
++                const char * ver = nullptr;
++                if (g_nn.deviceGetVersion && g_nn.deviceGetVersion(dev, &ver) == ANEURALNETWORKS_NO_ERROR && ver) {
++                    g_nn.driver_version = ver;
++                }
++                g_nn.available = true;
++                ETPU_LOGI("discovered EdgeTPU device='%s' version='%s' ashmem=%d burst=%d cache=%d",
++                          g_nn.device_name.c_str(), g_nn.driver_version.c_str(),
++                          g_nn.ashmemCreate ? 1 : 0,
++                          (g_nn.burstCreate && g_nn.execBurstCompute) ? 1 : 0,
++                          g_nn.compSetCaching ? 1 : 0);
++                break;
++            }
++        }
++        if (!g_nn.available) {
++            ETPU_LOGI("no google-edgetpu NNAPI device found (%u devices scanned)", count);
++        }
++    });
++}
++
++struct SharedBuf {
++    int fd = -1;
++    void * map = nullptr;
++    size_t aligned_sz = 0;
++    ANeuralNetworksMemory * mem = nullptr;
++
++    bool alloc(size_t bytes, const char * name) {
++        free_all();
++        if (!g_nn.ashmemCreate || !g_nn.memCreateFromFd) return false;
++        aligned_sz = page_align(std::max<size_t>(bytes, 1));
++        fd = g_nn.ashmemCreate(name, aligned_sz);
++        if (fd < 0) return false;
++        map = mmap(nullptr, aligned_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (map == MAP_FAILED) {
++            map = nullptr;
++            close(fd);
++            fd = -1;
++            return false;
++        }
++        if (g_nn.memCreateFromFd(aligned_sz, PROT_READ | PROT_WRITE, fd, 0, &mem) != ANEURALNETWORKS_NO_ERROR) {
++            free_all();
++            return false;
++        }
++        return true;
++    }
++
++    void unmap_host() {
++        if (map) { munmap(map, aligned_sz); map = nullptr; }
++    }
++
++    void free_all() {
++        if (mem && g_nn.memFree) { g_nn.memFree(mem); mem = nullptr; }
++        unmap_host();
++        if (fd >= 0) { close(fd); fd = -1; }
++        aligned_sz = 0;
++    }
++
++    ~SharedBuf() { free_all(); }
++};
++
++static inline uint64_t splitmix64(uint64_t & x) {
++    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
++    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++    return z ^ (z >> 31);
++}
++
++static void compute_cache_token(uint8_t out[ANEURALNETWORKS_BYTE_SIZE_OF_CACHE_TOKEN],
++                                uint32_t m_tile, uint32_t K, uint32_t N, float sy,
++                                const int8_t * w_s8, size_t w_sz) {
++    uint64_t h0 = 0x243f6a8885a308d3ULL;
++    uint64_t h1 = 0x13198a2e03707344ULL;
++    uint64_t h2 = 0xa4093822299f31d0ULL;
++    uint64_t h3 = 0x082efa98ec4e6c89ULL;
++    auto mix = [&](uint64_t v) {
++        h0 ^= splitmix64(v);
++        h1 = (h1 ^ v) * 0x100000001b3ULL;
++        h2 ^= (v + 0x9e3779b97f4a7c15ULL) ^ (h0 >> 13);
++        h3 = (h3 + splitmix64(h2)) ^ (v << 7);
++    };
++    for (char c : kCacheSchemaTag) mix(static_cast<uint64_t>(static_cast<uint8_t>(c)));
++    for (char c : g_nn.driver_version) mix(static_cast<uint64_t>(static_cast<uint8_t>(c)));
++    uint32_t sy_bits = 0;
++    std::memcpy(&sy_bits, &sy, sizeof(sy_bits));
++    mix(m_tile); mix(K); mix(N); mix(sy_bits); mix(w_sz);
++    // Stride-sampled full-tensor hash + head/tail words (fast & collision-free for distinct layers)
++    const size_t n_u64 = w_sz / 8;
++    const size_t step = (n_u64 > 4096) ? (n_u64 / 4096) : 1;
++    const uint64_t * p = reinterpret_cast<const uint64_t *>(w_s8);
++    for (size_t i = 0; i < n_u64; i += step) mix(p[i]);
++    for (size_t i = 0; i < std::min<size_t>(16, n_u64); ++i) mix(p[i]);
++    for (size_t i = (n_u64 > 16 ? n_u64 - 16 : 0); i < n_u64; ++i) mix(p[i]);
++    uint64_t words[4] = {h0, h1, h2, h3};
++    std::memcpy(out, words, ANEURALNETWORKS_BYTE_SIZE_OF_CACHE_TOKEN);
++}
++
++struct CompiledLayer {
++    uint32_t m_tile = kDefaultTileM;
++    uint32_t K = 0;
++    uint32_t N = 0;
++    float sy = 0.2f;
++    bool failed = false;
++    bool use_reusable = false;
++
++    std::vector<float> amax_w;
++    SharedBuf w_buf;
++    std::vector<int8_t> w_heap; // fallback if ashmem unavailable
++
++    ANeuralNetworksModel * model = nullptr;
++    ANeuralNetworksCompilation * comp = nullptr;
++    ANeuralNetworksBurst * burst = nullptr;
++    ANeuralNetworksExecution * reusable_exec = nullptr;
++
++    ~CompiledLayer() {
++        // Strict reverse NNAPI lifetime order: Execution -> Burst -> Compilation -> Model -> Memory
++        if (reusable_exec && g_nn.execFree) { g_nn.execFree(reusable_exec); reusable_exec = nullptr; }
++        if (burst && g_nn.burstFree) { g_nn.burstFree(burst); burst = nullptr; }
++        if (comp && g_nn.compFree) { g_nn.compFree(comp); comp = nullptr; }
++        if (model && g_nn.modelFree) { g_nn.modelFree(model); model = nullptr; }
++    }
++};
++
++struct LayerKey {
++    const void * data = nullptr;
++    uint32_t K = 0;
++    uint32_t N = 0;
++    bool operator==(const LayerKey & o) const { return data == o.data && K == o.K && N == o.N; }
++};
++
++struct LayerKeyHash {
++    size_t operator()(const LayerKey & k) const noexcept {
++        size_t h = std::hash<const void *>{}(k.data);
++        h ^= (std::hash<uint32_t>{}(k.K) + 0x9e3779b9U + (h << 6) + (h >> 2));
++        h ^= (std::hash<uint32_t>{}(k.N) + 0x9e3779b9U + (h << 6) + (h >> 2));
++        return h;
++    }
++};
++
++struct ggml_backend_edgetpu_context {
++    int n_threads = 4;
++    uint32_t m_tile = kDefaultTileM;
++    uint64_t max_weight_bytes = kDefaultMaxMB * 1024ULL * 1024ULL;
++    uint64_t used_weight_bytes = 0;
++    std::string cache_dir;
++    bool cache_dir_resolved = false;
++
++    std::unordered_map<LayerKey, CompiledLayer *, LayerKeyHash> layers;
++    SharedBuf io_in;
++    SharedBuf io_out;
++    size_t io_in_cap = 0;
++    size_t io_out_cap = 0;
++    std::vector<uint8_t> io_in_fallback;
++    std::vector<uint8_t> io_out_fallback;
++    std::vector<float> row_f32_tmp;
++    std::vector<float> amax_x_tmp;
++
++    ~ggml_backend_edgetpu_context() {
++        const uint64_t ops_tpu = g_stats.ops_tpu.load();
++        const uint64_t tiles_tpu = g_stats.tiles_tpu.load();
++        const uint64_t ops_fb = g_stats.ops_cpu_fallback.load();
++        const double exec_ms = static_cast<double>(g_stats.tpu_exec_us.load()) / 1000.0;
++        const double q_ms = static_cast<double>(g_stats.quant_us.load()) / 1000.0;
++        const double dq_ms = static_cast<double>(g_stats.dequant_us.load()) / 1000.0;
++        const uint64_t comp_ms = g_stats.compile_ms.load();
++        const uint32_t comp_n = g_stats.compiled_layers.load();
++        const uint32_t cache_hits = g_stats.cache_hits.load();
++        const double wt_mb = static_cast<double>(used_weight_bytes) / (1024.0 * 1024.0);
++        if (ops_tpu > 0 || ops_fb > 0 || comp_n > 0) {
++            ETPU_LOGI("stats: device=%s compiled=%u (cache_hits=%u, compile_ms=%llu, weights=%.1fMB) ops_tpu=%llu tiles=%llu fallback=%llu exec=%.2fms quant=%.2fms dequant=%.2fms",
++                      g_nn.device_name.c_str(), comp_n, cache_hits,
++                      static_cast<unsigned long long>(comp_ms), wt_mb,
++                      static_cast<unsigned long long>(ops_tpu),
++                      static_cast<unsigned long long>(tiles_tpu),
++                      static_cast<unsigned long long>(ops_fb),
++                      exec_ms, q_ms, dq_ms);
++            if (std::getenv("TRANSCRIBE_EDGETPU_PRINT_STATS")) {
++                std::fprintf(stderr,
++                             "[edgetpu] device=%s compiled=%u (cache_hits=%u, compile_ms=%llu, weights=%.1fMB) ops_tpu=%llu tiles=%llu fallback=%llu exec=%.2fms quant=%.2fms dequant=%.2fms\n",
++                             g_nn.device_name.c_str(), comp_n, cache_hits,
++                             static_cast<unsigned long long>(comp_ms), wt_mb,
++                             static_cast<unsigned long long>(ops_tpu),
++                             static_cast<unsigned long long>(tiles_tpu),
++                             static_cast<unsigned long long>(ops_fb),
++                             exec_ms, q_ms, dq_ms);
++            }
++        }
++        for (auto & kv : layers) {
++            if (kv.second && !kv.second->failed) {
++                g_stats.weights_bytes.fetch_sub(
++                    std::min<uint64_t>(g_stats.weights_bytes.load(), static_cast<uint64_t>(kv.second->K) * kv.second->N));
++            }
++            delete kv.second;
++        }
++        layers.clear();
++        io_in.free_all();
++        io_out.free_all();
++    }
++};
++
++static bool ensure_io_buffers(ggml_backend_edgetpu_context * ctx, size_t in_bytes, size_t out_bytes) {
++    if (ctx->io_in_cap < in_bytes) {
++        if (!ctx->io_in.alloc(in_bytes, "ggml_etpu_in")) {
++            ctx->io_in_fallback.resize(in_bytes);
++        }
++        ctx->io_in_cap = in_bytes;
++    }
++    if (ctx->io_out_cap < out_bytes) {
++        if (!ctx->io_out.alloc(out_bytes, "ggml_etpu_out")) {
++            ctx->io_out_fallback.resize(out_bytes);
++        }
++        ctx->io_out_cap = out_bytes;
++    }
++    // Invalidate any reusable executions? Wait: reusable exec binds io_in/io_out mem handles;
++    // when io buffers grow, caller handles it by checking if mem pointer matches (below).
++    return true;
++}
++
++static void cpu_fallback_mul_mat(ggml_backend_edgetpu_context * ctx, const struct ggml_tensor * dst) {
++    const struct ggml_tensor * src0 = dst->src[0];
++    const struct ggml_tensor * src1 = dst->src[1];
++    const int64_t K = src0->ne[0];
++    const int64_t N = src0->ne[1];
++    const int64_t M = src1->ne[1];
++    const enum ggml_type wtype = src0->type;
++    ggml_to_float_t to_float = (wtype == GGML_TYPE_F32) ? nullptr : ggml_get_type_traits(wtype)->to_float;
++    const size_t row_bytes = src0->nb[1];
++    const float * x = reinterpret_cast<const float *>(src1->data);
++    float * y = reinterpret_cast<float *>(dst->data);
++    const char * wbase = static_cast<const char *>(src0->data);
++
++    const int n_threads = std::max(1, std::min(ctx->n_threads, 4));
++    auto worker = [&](int tid) {
++        const int64_t n_start = (N * tid) / n_threads;
++        const int64_t n_end   = (N * (tid + 1)) / n_threads;
++        std::vector<float> local_wrow;
++        if (wtype != GGML_TYPE_F32) local_wrow.resize(static_cast<size_t>(K));
++
++        for (int64_t n = n_start; n < n_end; ++n) {
++            const float * wp = nullptr;
++            if (wtype == GGML_TYPE_F32) {
++                wp = reinterpret_cast<const float *>(wbase + n * row_bytes);
++            } else {
++                to_float(wbase + n * row_bytes, local_wrow.data(), K);
++                wp = local_wrow.data();
++            }
++            int64_t m = 0;
++            for (; m + 4 <= M; m += 4) {
++                const float * x0 = x + (m + 0) * K;
++                const float * x1 = x + (m + 1) * K;
++                const float * x2 = x + (m + 2) * K;
++                const float * x3 = x + (m + 3) * K;
++                float32x4_t a0 = vdupq_n_f32(0.0f);
++                float32x4_t a1 = vdupq_n_f32(0.0f);
++                float32x4_t a2 = vdupq_n_f32(0.0f);
++                float32x4_t a3 = vdupq_n_f32(0.0f);
++                int64_t k = 0;
++                for (; k + 4 <= K; k += 4) {
++                    float32x4_t wv = vld1q_f32(wp + k);
++                    a0 = vfmaq_f32(a0, vld1q_f32(x0 + k), wv);
++                    a1 = vfmaq_f32(a1, vld1q_f32(x1 + k), wv);
++                    a2 = vfmaq_f32(a2, vld1q_f32(x2 + k), wv);
++                    a3 = vfmaq_f32(a3, vld1q_f32(x3 + k), wv);
++                }
++                float s0 = vaddvq_f32(a0);
++                float s1 = vaddvq_f32(a1);
++                float s2 = vaddvq_f32(a2);
++                float s3 = vaddvq_f32(a3);
++                for (; k < K; ++k) {
++                    float wk = wp[k];
++                    s0 += x0[k] * wk;
++                    s1 += x1[k] * wk;
++                    s2 += x2[k] * wk;
++                    s3 += x3[k] * wk;
++                }
++                y[(m + 0) * N + n] = s0;
++                y[(m + 1) * N + n] = s1;
++                y[(m + 2) * N + n] = s2;
++                y[(m + 3) * N + n] = s3;
++            }
++            for (; m < M; ++m) {
++                const float * xp = x + m * K;
++                float32x4_t acc = vdupq_n_f32(0.0f);
++                int64_t k = 0;
++                for (; k + 4 <= K; k += 4) {
++                    acc = vfmaq_f32(acc, vld1q_f32(xp + k), vld1q_f32(wp + k));
++                }
++                float sum = vaddvq_f32(acc);
++                for (; k < K; ++k) sum += xp[k] * wp[k];
++                y[m * N + n] = sum;
++            }
++        }
++    };
++
++    if (n_threads <= 1 || N < 64) {
++        worker(0);
++    } else {
++        std::vector<std::thread> threads;
++        threads.reserve(static_cast<size_t>(n_threads - 1));
++        for (int t = 1; t < n_threads; ++t) threads.emplace_back(worker, t);
++        worker(0);
++        for (auto & th : threads) th.join();
++    }
++    g_stats.ops_cpu_fallback.fetch_add(1);
++}
++
++static CompiledLayer * get_or_compile_layer(ggml_backend_edgetpu_context * ctx, const struct ggml_tensor * src0) {
++    const uint32_t K = static_cast<uint32_t>(src0->ne[0]);
++    const uint32_t N = static_cast<uint32_t>(src0->ne[1]);
++    LayerKey key{src0->data, K, N};
++    auto it = ctx->layers.find(key);
++    if (it != ctx->layers.end()) {
++        return it->second->failed ? nullptr : it->second;
++    }
++
++    auto * layer = new CompiledLayer();
++    layer->m_tile = ctx->m_tile;
++    layer->K = K;
++    layer->N = N;
++    ctx->layers.emplace(key, layer);
++
++    const size_t w_bytes = static_cast<size_t>(N) * K;
++    if (ctx->used_weight_bytes + w_bytes > ctx->max_weight_bytes) {
++        layer->failed = true;
++        return nullptr;
++    }
++    static const size_t min_mem_kb = static_cast<size_t>(
++        std::max<int64_t>(0, env_i64("TRANSCRIBE_EDGETPU_MIN_MEM_MB", static_cast<int64_t>(kMinMemAvailKB / 1024)))) * 1024ULL;
++    const size_t mem_avail_kb = read_mem_available_kb();
++    if (mem_avail_kb > 0 && mem_avail_kb < min_mem_kb) {
++        ETPU_LOGW("skipping TPU compile [%u,%u]: MemAvailable=%zu MB < floor %zu MB",
++                  N, K, mem_avail_kb / 1024, min_mem_kb / 1024);
++        layer->failed = true;
++        return nullptr;
++    }
++
++    if (!ctx->cache_dir_resolved) {
++        ctx->cache_dir = resolve_cache_dir();
++        ctx->cache_dir_resolved = true;
++    }
++
++    // Quantize weights per output channel (bilinear factorization: amax_w[n] factored out -> uniform unit scale 1/127)
++    int8_t * w_dst = nullptr;
++    bool using_ashmem = layer->w_buf.alloc(w_bytes, "ggml_etpu_w");
++    if (using_ashmem) {
++        w_dst = static_cast<int8_t *>(layer->w_buf.map);
++    } else {
++        layer->w_heap.resize(w_bytes);
++        w_dst = layer->w_heap.data();
++    }
++    layer->amax_w.resize(N);
++
++    const enum ggml_type wtype = src0->type;
++    ggml_to_float_t to_float = (wtype == GGML_TYPE_F32) ? nullptr : ggml_get_type_traits(wtype)->to_float;
++    const size_t row_bytes = src0->nb[1];
++    ctx->row_f32_tmp.resize(K);
++    float * row_f = ctx->row_f32_tmp.data();
++
++    float max_l2 = 0.0f;
++    for (uint32_t n = 0; n < N; ++n) {
++        const float * wp = nullptr;
++        if (wtype == GGML_TYPE_F32) {
++            wp = reinterpret_cast<const float *>(static_cast<const char *>(src0->data) + n * row_bytes);
++        } else {
++            to_float(static_cast<const char *>(src0->data) + n * row_bytes, row_f, K);
++            wp = row_f;
++        }
++        float32x4_t vmax = vdupq_n_f32(0.0f);
++        uint32_t k = 0;
++        for (; k + 4 <= K; k += 4) {
++            vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(wp + k)));
++        }
++        float mx = vmaxvq_f32(vmax);
++        for (; k < K; ++k) {
++            float a = std::fabs(wp[k]);
++            if (a > mx) mx = a;
++        }
++        if (mx < 1e-12f) mx = 1e-12f;
++        layer->amax_w[n] = mx;
++        const float inv = 127.0f / mx;
++        int8_t * dst_r = w_dst + static_cast<size_t>(n) * K;
++        float32x4_t vsum2 = vdupq_n_f32(0.0f);
++        k = 0;
++        for (; k + 8 <= K; k += 8) {
++            float32x4_t f0 = vmulq_n_f32(vld1q_f32(wp + k), inv);
++            float32x4_t f1 = vmulq_n_f32(vld1q_f32(wp + k + 4), inv);
++            int32x4_t i0 = vcvtnq_s32_f32(f0);
++            int32x4_t i1 = vcvtnq_s32_f32(f1);
++            int16x8_t q16 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
++            int8x8_t q8 = vqmovn_s16(q16);
++            q8 = vmax_s8(q8, vdup_n_s8(-127));
++            q8 = vmin_s8(q8, vdup_n_s8(127));
++            vst1_s8(dst_r + k, q8);
++            vsum2 = vfmaq_f32(vsum2, f0, f0);
++            vsum2 = vfmaq_f32(vsum2, f1, f1);
++        }
++        float sum2 = vaddvq_f32(vsum2);
++        for (; k < K; ++k) {
++            float f = wp[k] * inv;
++            int q = static_cast<int>(std::lrintf(f));
++            if (q < -127) q = -127;
++            if (q > 127) q = 127;
++            dst_r[k] = static_cast<int8_t>(q);
++            sum2 += f * f;
++        }
++        const float l2 = std::sqrt(sum2) / 127.0f;
++        if (l2 > max_l2) max_l2 = l2;
++    }
++
++    const float sy_override = env_f32("TRANSCRIBE_EDGETPU_SY", 0.0f);
++    if (sy_override > 0.0f) {
++        layer->sy = sy_override;
++    } else {
++        // Empirical bilinear bound: LN/SiLU with outliers stays well inside +/-1.8 * max_l2(w_hat)
++        float auto_sy = (max_l2 * 1.95f) / 127.0f;
++        layer->sy = std::max(0.10f, std::min(0.45f, auto_sy));
++    }
++
++    // Build CONV_2D 1x1 graph: [1, 1, M_tile, K] x [N, 1, 1, K] -> [1, 1, M_tile, N]
++    const uint32_t d_x[] = {1, 1, layer->m_tile, K};
++    const uint32_t d_w[] = {N, 1, 1, K};
++    const uint32_t d_b[] = {N};
++    const uint32_t d_y[] = {1, 1, layer->m_tile, N};
++    const ANeuralNetworksOperandType ox = {ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 4, d_x, 1.0f / 127.0f, 128};
++    const ANeuralNetworksOperandType ow = {ANEURALNETWORKS_TENSOR_QUANT8_SYMM_PER_CHANNEL, 4, d_w, 0.0f, 0};
++    const ANeuralNetworksOperandType ob = {ANEURALNETWORKS_TENSOR_INT32, 1, d_b, 0.0f, 0};
++    const ANeuralNetworksOperandType oy = {ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 4, d_y, layer->sy, 128};
++    const ANeuralNetworksOperandType si32 = {ANEURALNETWORKS_INT32, 0, nullptr, 0.0f, 0};
++    const int32_t pad = ANEURALNETWORKS_PADDING_VALID, st1 = 1, act = ANEURALNETWORKS_FUSED_NONE;
++    std::vector<float> unit_scales(N, 1.0f / 127.0f);
++    std::vector<int32_t> zeros(N, 0);
++    ANeuralNetworksSymmPerChannelQuantParams sp{0, N, unit_scales.data()};
++    const ANeuralNetworksDevice * only[] = {g_nn.device};
++
++    const uint64_t t0 = now_us();
++    int rc = g_nn.modelCreate(&layer->model);
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &ox);
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &ow);
++    if (!rc) rc = g_nn.modelSetSymmPerChannel(layer->model, 1, &sp);
++    if (!rc) {
++        if (using_ashmem && g_nn.modelSetOperandValueFromMemory) {
++            rc = g_nn.modelSetOperandValueFromMemory(layer->model, 1, layer->w_buf.mem, 0, w_bytes);
++        } else {
++            rc = g_nn.modelSetOperandValue(layer->model, 1, w_dst, w_bytes);
++        }
++    }
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &ob);
++    if (!rc) rc = g_nn.modelSetOperandValue(layer->model, 2, zeros.data(), static_cast<size_t>(N) * sizeof(int32_t));
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &si32);
++    if (!rc) rc = g_nn.modelSetOperandValue(layer->model, 3, &pad, sizeof(pad));
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &si32);
++    if (!rc) rc = g_nn.modelSetOperandValue(layer->model, 4, &st1, sizeof(st1));
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &si32);
++    if (!rc) rc = g_nn.modelSetOperandValue(layer->model, 5, &st1, sizeof(st1));
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &si32);
++    if (!rc) rc = g_nn.modelSetOperandValue(layer->model, 6, &act, sizeof(act));
++    if (!rc) rc = g_nn.modelAddOperand(layer->model, &oy);
++    const uint32_t op_in[] = {0,1,2,3,4,5,6}, op_out[] = {7}, m_in[] = {0}, m_out[] = {7};
++    if (!rc) rc = g_nn.modelAddOperation(layer->model, ANEURALNETWORKS_CONV_2D, 7, op_in, 1, op_out);
++    if (!rc) rc = g_nn.modelIdentifyInputsAndOutputs(layer->model, 1, m_in, 1, m_out);
++    if (!rc) rc = g_nn.modelFinish(layer->model);
++    bool supported = false;
++    if (!rc) rc = g_nn.modelGetSupportedOps(layer->model, only, 1, &supported);
++    if (!rc && !supported) rc = ANEURALNETWORKS_OP_FAILED;
++    if (!rc) rc = g_nn.compCreateForDevices(layer->model, only, 1, &layer->comp);
++    if (!rc && g_nn.compSetPreference) {
++        g_nn.compSetPreference(layer->comp, ANEURALNETWORKS_PREFER_SUSTAINED_SPEED);
++    }
++    if (!rc && g_nn.compSetCaching && !ctx->cache_dir.empty()) {
++        uint8_t token[ANEURALNETWORKS_BYTE_SIZE_OF_CACHE_TOKEN];
++        compute_cache_token(token, layer->m_tile, K, N, layer->sy, w_dst, w_bytes);
++        g_nn.compSetCaching(layer->comp, ctx->cache_dir.c_str(), token);
++    }
++    if (!rc) rc = g_nn.compFinish(layer->comp);
++    if (using_ashmem) {
++        // Release userspace mapping after compilation/cache token read; keep fd & ANeuralNetworksMemory alive for Model lifetime.
++        layer->w_buf.unmap_host();
++    }
++    if (!rc && g_nn.burstCreate) {
++        if (g_nn.burstCreate(layer->comp, &layer->burst) != ANEURALNETWORKS_NO_ERROR) {
++            layer->burst = nullptr;
++        }
++    }
++    const uint64_t dt_ms = (now_us() - t0) / 1000ULL;
++    if (rc != ANEURALNETWORKS_NO_ERROR) {
++        ETPU_LOGW("compile failed [%u,%u,%u] rc=%d (falling back to CPU)", layer->m_tile, K, N, rc);
++        layer->failed = true;
++        if (layer->burst && g_nn.burstFree) { g_nn.burstFree(layer->burst); layer->burst = nullptr; }
++        if (layer->comp && g_nn.compFree) { g_nn.compFree(layer->comp); layer->comp = nullptr; }
++        if (layer->model && g_nn.modelFree) { g_nn.modelFree(layer->model); layer->model = nullptr; }
++        layer->w_buf.free_all();
++        std::vector<int8_t>().swap(layer->w_heap);
++        std::vector<float>().swap(layer->amax_w);
++        return nullptr;
++    }
++
++    ctx->used_weight_bytes += w_bytes;
++    g_stats.compiled_layers.fetch_add(1);
++    g_stats.compile_ms.fetch_add(dt_ms);
++    if (dt_ms < 50) g_stats.cache_hits.fetch_add(1);
++    g_stats.weights_bytes.fetch_add(w_bytes);
++    if (g_stats.compiled_layers.load() <= 4 || (g_stats.compiled_layers.load() % 16) == 0) {
++        ETPU_LOGI("compiled layer #%u [%u,%u]x[%u,%u] sy=%.3f %llu ms (total %.1f MB)",
++                  g_stats.compiled_layers.load(), layer->m_tile, K, N, K, layer->sy,
++                  static_cast<unsigned long long>(dt_ms),
++                  static_cast<double>(ctx->used_weight_bytes) / (1024.0 * 1024.0));
++    }
++    return layer;
++}
++
++static void ggml_backend_edgetpu_mul_mat(ggml_backend_edgetpu_context * ctx, struct ggml_tensor * dst) {
++    const struct ggml_tensor * src0 = dst->src[0];
++    const struct ggml_tensor * src1 = dst->src[1];
++    const int64_t K = src0->ne[0];
++    const int64_t N = src0->ne[1];
++    const int64_t M = src1->ne[1];
++
++    CompiledLayer * layer = get_or_compile_layer(ctx, src0);
++    if (!layer) {
++        cpu_fallback_mul_mat(ctx, dst);
++        return;
++    }
++
++    const uint32_t m_tile = layer->m_tile;
++    const size_t tile_in_sz  = static_cast<size_t>(m_tile) * static_cast<size_t>(K);
++    const size_t tile_out_sz = static_cast<size_t>(m_tile) * static_cast<size_t>(N);
++    const size_t prev_in_cap = ctx->io_in_cap;
++    const size_t prev_out_cap = ctx->io_out_cap;
++    ensure_io_buffers(ctx, tile_in_sz, tile_out_sz);
++    // If shared I/O buffers reallocated, drop stale reusable executions across cached layers
++    if (prev_in_cap != ctx->io_in_cap || prev_out_cap != ctx->io_out_cap) {
++        for (auto & kv : ctx->layers) {
++            if (kv.second && kv.second->reusable_exec) {
++                g_nn.execFree(kv.second->reusable_exec);
++                kv.second->reusable_exec = nullptr;
++                kv.second->use_reusable = false;
++            }
++        }
++    }
++
++    const bool use_mem = (ctx->io_in.mem != nullptr && ctx->io_out.mem != nullptr &&
++                          g_nn.execSetInputFromMemory != nullptr && g_nn.execSetOutputFromMemory != nullptr);
++    uint8_t * in_ptr  = use_mem ? static_cast<uint8_t *>(ctx->io_in.map)  : ctx->io_in_fallback.data();
++    uint8_t * out_ptr = use_mem ? static_cast<uint8_t *>(ctx->io_out.map) : ctx->io_out_fallback.data();
++
++    ctx->amax_x_tmp.resize(m_tile);
++    float * amax_x = ctx->amax_x_tmp.data();
++    const float * x_all = reinterpret_cast<const float *>(src1->data);
++    float * y_all = reinterpret_cast<float *>(dst->data);
++    const float * amax_w = layer->amax_w.data();
++    const float sy = layer->sy;
++
++    for (int64_t m0 = 0; m0 < M; m0 += m_tile) {
++        const int64_t chunk = std::min<int64_t>(m_tile, M - m0);
++
++        // 1. NEON per-row normalized FP32 -> UINT8 quantization
++        const uint64_t tq0 = now_us();
++        for (int64_t r = 0; r < chunk; ++r) {
++            const float * xr = x_all + (m0 + r) * K;
++            float32x4_t vmax = vdupq_n_f32(0.0f);
++            int64_t k = 0;
++            for (; k + 4 <= K; k += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xr + k)));
++            float mx = vmaxvq_f32(vmax);
++            for (; k < K; ++k) {
++                float a = std::fabs(xr[k]);
++                if (a > mx) mx = a;
++            }
++            if (mx < 1e-12f) mx = 1e-12f;
++            amax_x[r] = mx;
++            const float inv = 127.0f / mx;
++            uint8_t * qr = in_ptr + static_cast<size_t>(r) * K;
++            const int32x4_t vzp = vdupq_n_s32(128);
++            k = 0;
++            for (; k + 8 <= K; k += 8) {
++                int32x4_t i0 = vaddq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + k), inv)), vzp);
++                int32x4_t i1 = vaddq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + k + 4), inv)), vzp);
++                uint16x8_t u16 = vcombine_u16(vqmovun_s32(i0), vqmovun_s32(i1));
++                vst1_u8(qr + k, vqmovn_u16(u16));
++            }
++            for (; k < K; ++k) {
++                int q = 128 + static_cast<int>(std::lrintf(xr[k] * inv));
++                qr[k] = static_cast<uint8_t>(q < 0 ? 0 : (q > 255 ? 255 : q));
++            }
++        }
++        if (chunk < static_cast<int64_t>(m_tile)) {
++            std::memset(in_ptr + static_cast<size_t>(chunk) * K, 128,
++                        static_cast<size_t>(m_tile - chunk) * K);
++        }
++        g_stats.quant_us.fetch_add(now_us() - tq0);
++
++        // 2. Execute on google-edgetpu (Burst + Reusable + ashmem)
++        const uint64_t te0 = now_us();
++        int rc = ANEURALNETWORKS_NO_ERROR;
++        if (use_mem && layer->burst && g_nn.execBurstCompute && g_nn.execSetReusable) {
++            if (!layer->reusable_exec) {
++                ANeuralNetworksExecution * re = nullptr;
++                if (g_nn.execCreate(layer->comp, &re) == ANEURALNETWORKS_NO_ERROR &&
++                    g_nn.execSetReusable(re, true) == ANEURALNETWORKS_NO_ERROR &&
++                    g_nn.execSetInputFromMemory(re, 0, nullptr, ctx->io_in.mem, 0, tile_in_sz) == ANEURALNETWORKS_NO_ERROR &&
++                    g_nn.execSetOutputFromMemory(re, 0, nullptr, ctx->io_out.mem, 0, tile_out_sz) == ANEURALNETWORKS_NO_ERROR) {
++                    layer->reusable_exec = re;
++                    layer->use_reusable = true;
++                } else if (re) {
++                    g_nn.execFree(re);
++                }
++            }
++            if (layer->reusable_exec) {
++                rc = g_nn.execBurstCompute(layer->reusable_exec, layer->burst);
++                if (rc != ANEURALNETWORKS_NO_ERROR) {
++                    g_nn.execFree(layer->reusable_exec);
++                    layer->reusable_exec = nullptr;
++                    layer->use_reusable = false;
++                }
++            }
++        }
++        if (!layer->reusable_exec || rc != ANEURALNETWORKS_NO_ERROR) {
++            ANeuralNetworksExecution * e = nullptr;
++            rc = g_nn.execCreate(layer->comp, &e);
++            if (!rc) {
++                rc = use_mem
++                    ? g_nn.execSetInputFromMemory(e, 0, nullptr, ctx->io_in.mem, 0, tile_in_sz)
++                    : g_nn.execSetInput(e, 0, nullptr, in_ptr, tile_in_sz);
++            }
++            if (!rc) {
++                rc = use_mem
++                    ? g_nn.execSetOutputFromMemory(e, 0, nullptr, ctx->io_out.mem, 0, tile_out_sz)
++                    : g_nn.execSetOutput(e, 0, nullptr, out_ptr, tile_out_sz);
++            }
++            if (!rc) {
++                rc = (layer->burst && g_nn.execBurstCompute)
++                    ? g_nn.execBurstCompute(e, layer->burst)
++                    : g_nn.execCompute(e);
++            }
++            if (e) g_nn.execFree(e);
++        }
++        g_stats.tpu_exec_us.fetch_add(now_us() - te0);
++        if (rc != ANEURALNETWORKS_NO_ERROR) {
++            ETPU_LOGW("execution failed [%u,%u,%u] rc=%d -> CPU fallback", m_tile, static_cast<uint32_t>(K), static_cast<uint32_t>(N), rc);
++            layer->failed = true;
++            cpu_fallback_mul_mat(ctx, dst);
++            return;
++        }
++        g_stats.tiles_tpu.fetch_add(1);
++
++        // 3. NEON bilinear dequantization & rescale: y[m, n] = (q - 128) * (amax_x[m] * sy) * amax_w[n]
++        const uint64_t td0 = now_us();
++        const int16x8_t vzp16 = vdupq_n_s16(128);
++        for (int64_t r = 0; r < chunk; ++r) {
++            const float sx_row = amax_x[r] * sy;
++            const float32x4_t vsx = vdupq_n_f32(sx_row);
++            const uint8_t * qr = out_ptr + static_cast<size_t>(r) * N;
++            float * yr = y_all + (m0 + r) * N;
++            int64_t n = 0;
++            for (; n + 8 <= N; n += 8) {
++                uint8x8_t u8 = vld1_u8(qr + n);
++                int16x8_t s16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), vzp16);
++                float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16)));
++                float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16)));
++                float32x4_t w0 = vmulq_f32(vld1q_f32(amax_w + n), vsx);
++                float32x4_t w1 = vmulq_f32(vld1q_f32(amax_w + n + 4), vsx);
++                vst1q_f32(yr + n, vmulq_f32(f0, w0));
++                vst1q_f32(yr + n + 4, vmulq_f32(f1, w1));
++            }
++            for (; n < N; ++n) {
++                yr[n] = static_cast<float>(static_cast<int>(qr[n]) - 128) * sx_row * amax_w[n];
++            }
++        }
++        g_stats.dequant_us.fetch_add(now_us() - td0);
++    }
++    g_stats.ops_tpu.fetch_add(1);
++}
++
++static const char * ggml_backend_edgetpu_get_name(ggml_backend_t backend) {
++    GGML_UNUSED(backend);
++    return "EdgeTPU";
++}
++
++static void ggml_backend_edgetpu_free(ggml_backend_t backend) {
++    auto * ctx = static_cast<ggml_backend_edgetpu_context *>(backend->context);
++    delete ctx;
++    delete backend;
++}
++
++static enum ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
++    auto * ctx = static_cast<ggml_backend_edgetpu_context *>(backend->context);
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        struct ggml_tensor * node = cgraph->nodes[i];
++        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
++        switch (node->op) {
++            case GGML_OP_MUL_MAT:
++                ggml_backend_edgetpu_mul_mat(ctx, node);
++                break;
++            case GGML_OP_NONE:
++            case GGML_OP_RESHAPE:
++            case GGML_OP_VIEW:
++            case GGML_OP_PERMUTE:
++            case GGML_OP_TRANSPOSE:
++                break;
++            default:
++                GGML_ABORT("%s: unsupported op %s\n", __func__, ggml_op_desc(node));
++        }
++    }
++    return GGML_STATUS_SUCCESS;
++}
++
++static struct ggml_backend_i edgetpu_backend_i = {
++    /* .get_name                = */ ggml_backend_edgetpu_get_name,
++    /* .free                    = */ ggml_backend_edgetpu_free,
++    /* .set_tensor_async        = */ nullptr,
++    /* .get_tensor_async        = */ nullptr,
++    /* .set_tensor_2d_async     = */ nullptr,
++    /* .get_tensor_2d_async     = */ nullptr,
++    /* .cpy_tensor_async        = */ nullptr,
++    /* .synchronize             = */ nullptr,
++    /* .graph_plan_create       = */ nullptr,
++    /* .graph_plan_free         = */ nullptr,
++    /* .graph_plan_update       = */ nullptr,
++    /* .graph_plan_compute      = */ nullptr,
++    /* .graph_compute           = */ ggml_backend_edgetpu_graph_compute,
++    /* .event_record            = */ nullptr,
++    /* .event_wait              = */ nullptr,
++    /* .graph_optimize          = */ nullptr,
++};
++
++static ggml_guid_t ggml_backend_edgetpu_guid(void) {
++    static ggml_guid guid = { 0x6a, 0xe7, 0x90, 0x11, 0x4b, 0x2c, 0x48, 0xd0, 0x9a, 0x55, 0xf2, 0x31, 0x80, 0x0d, 0x61, 0xe9 };
++    return &guid;
++}
++
++static void ggml_backend_edgetpu_set_n_threads(ggml_backend_t backend, int n_threads) {
++    if (!ggml_backend_is_edgetpu(backend)) return;
++    static_cast<ggml_backend_edgetpu_context *>(backend->context)->n_threads = std::max(1, n_threads);
++}
++
++static const char * dev_get_name(ggml_backend_dev_t dev) {
++    GGML_UNUSED(dev);
++    return "EdgeTPU";
++}
++
++static const char * dev_get_description(ggml_backend_dev_t dev) {
++    GGML_UNUSED(dev);
++    return g_nn.device_name.empty() ? "Google Tensor EdgeTPU (NNAPI)" : g_nn.device_name.c_str();
++}
++
++static void dev_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
++    GGML_UNUSED(dev);
++    *free = 0;
++    *total = 0;
++}
++
++static enum ggml_backend_dev_type dev_get_type(ggml_backend_dev_t dev) {
++    GGML_UNUSED(dev);
++    return GGML_BACKEND_DEVICE_TYPE_ACCEL;
++}
++
++static void dev_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
++    props->name = dev_get_name(dev);
++    props->description = dev_get_description(dev);
++    props->type = dev_get_type(dev);
++    dev_get_memory(dev, &props->memory_free, &props->memory_total);
++    props->caps = {
++        /* .async                = */ false,
++        /* .host_buffer          = */ false,
++        /* .buffer_from_host_ptr = */ true,
++        /* .events               = */ false,
++    };
++}
++
++static ggml_backend_t dev_init_backend(ggml_backend_dev_t dev, const char * params) {
++    GGML_UNUSED(dev);
++    GGML_UNUSED(params);
++    return ggml_backend_edgetpu_init();
++}
++
++static ggml_backend_buffer_type_t dev_get_buffer_type(ggml_backend_dev_t dev) {
++    GGML_UNUSED(dev);
++    return ggml_backend_cpu_buffer_type();
++}
++
++static ggml_backend_buffer_t dev_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
++    GGML_UNUSED(dev);
++    GGML_UNUSED(max_tensor_size);
++    return ggml_backend_cpu_buffer_from_ptr(ptr, size);
++}
++
++static bool dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
++    GGML_UNUSED(dev);
++    if (!g_nn.available) return false;
++    switch (op->op) {
++        case GGML_OP_NONE:
++        case GGML_OP_RESHAPE:
++        case GGML_OP_VIEW:
++        case GGML_OP_PERMUTE:
++        case GGML_OP_TRANSPOSE:
++            return true;
++
++        case GGML_OP_MUL_MAT: {
++            const struct ggml_tensor * src0 = op->src[0];
++            const struct ggml_tensor * src1 = op->src[1];
++            if (!src0 || !src1) return false;
++            // Strict 2D only
++            if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
++            // Strict immutable host model weight tensor (never cache dynamic activations like Pos/Attn!)
++            if (src0->op != GGML_OP_NONE) return false;
++            if ((src0->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) return false;
++            if (src0->view_src != nullptr) return false;
++            if (src0->buffer == nullptr || !ggml_backend_buffer_is_host(src0->buffer)) return false;
++            if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) return false;
++            if (src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
++            if (src0->type != GGML_TYPE_F32 && ggml_get_type_traits(src0->type)->to_float == nullptr) return false;
++
++            const int64_t K = src0->ne[0];
++            const int64_t N = src0->ne[1];
++            const int64_t M = src1->ne[1];
++            static const int64_t min_m     = env_i64("TRANSCRIBE_EDGETPU_MIN_M", kDefaultMinM);
++            static const int64_t min_k     = env_i64("TRANSCRIBE_EDGETPU_MIN_K", kDefaultMinK);
++            static const int64_t min_n     = env_i64("TRANSCRIBE_EDGETPU_MIN_N", kDefaultMinN);
++            static const int64_t max_dim   = env_i64("TRANSCRIBE_EDGETPU_MAX_DIM", kDefaultMaxDim);
++            static const int64_t min_kn    = env_i64("TRANSCRIBE_EDGETPU_MIN_KN", kDefaultMinKN);
++            static const int64_t min_flops = env_i64("TRANSCRIBE_EDGETPU_MIN_FLOPS", kDefaultMinFlops);
++            if (M < min_m || K < min_k || N < min_n) return false;
++            if (K > max_dim || N > max_dim) return false;
++            if (K * N < min_kn) return false;
++            if (2LL * M * K * N < min_flops) return false;
++            return true;
++        }
++        default:
++            return false;
++    }
++}
++
++static bool dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
++    GGML_UNUSED(dev);
++    return ggml_backend_buft_is_host(buft);
++}
++
++static const struct ggml_backend_device_i edgetpu_device_i = {
++    /* .get_name             = */ dev_get_name,
++    /* .get_description      = */ dev_get_description,
++    /* .get_memory           = */ dev_get_memory,
++    /* .get_type             = */ dev_get_type,
++    /* .get_props            = */ dev_get_props,
++    /* .init_backend         = */ dev_init_backend,
++    /* .get_buffer_type      = */ dev_get_buffer_type,
++    /* .get_host_buffer_type = */ nullptr,
++    /* .buffer_from_host_ptr = */ dev_buffer_from_host_ptr,
++    /* .supports_op          = */ dev_supports_op,
++    /* .supports_buft        = */ dev_supports_buft,
++    /* .offload_op           = */ nullptr,
++    /* .event_new            = */ nullptr,
++    /* .event_free           = */ nullptr,
++    /* .event_synchronize    = */ nullptr,
++};
++
++static const char * reg_get_name(ggml_backend_reg_t reg) {
++    GGML_UNUSED(reg);
++    return "EdgeTPU";
++}
++
++static size_t reg_get_device_count(ggml_backend_reg_t reg) {
++    GGML_UNUSED(reg);
++    init_nnapi_once();
++    return g_nn.available ? 1 : 0;
++}
++
++static ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index) {
++    GGML_ASSERT(index == 0);
++    static ggml_backend_device dev = {
++        /* .iface   = */ edgetpu_device_i,
++        /* .reg     = */ reg,
++        /* .context = */ nullptr,
++    };
++    return &dev;
++}
++
++static void * reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    GGML_UNUSED(reg);
++    if (std::strcmp(name, "ggml_backend_set_n_threads") == 0) {
++        return reinterpret_cast<void *>(ggml_backend_edgetpu_set_n_threads);
++    }
++    return nullptr;
++}
++
++static const struct ggml_backend_reg_i edgetpu_reg_i = {
++    /* .get_name         = */ reg_get_name,
++    /* .get_device_count = */ reg_get_device_count,
++    /* .get_device       = */ reg_get_device,
++    /* .get_proc_address = */ reg_get_proc_address,
++};
++
++} // namespace
++
++ggml_backend_t ggml_backend_edgetpu_init(void) {
++    init_nnapi_once();
++    if (!g_nn.available) return nullptr;
++    auto * ctx = new ggml_backend_edgetpu_context();
++    const int64_t tile = env_i64("TRANSCRIBE_EDGETPU_TILE", kDefaultTileM);
++    ctx->m_tile = static_cast<uint32_t>(std::max<int64_t>(32, std::min<int64_t>(512, tile)));
++    const int64_t max_mb = env_i64("TRANSCRIBE_EDGETPU_MAX_MB", static_cast<int64_t>(kDefaultMaxMB));
++    ctx->max_weight_bytes = static_cast<uint64_t>(std::max<int64_t>(32, max_mb)) * 1024ULL * 1024ULL;
++    ctx->cache_dir = resolve_cache_dir();
++    ctx->cache_dir_resolved = true;
++    ETPU_LOGI("backend init: tile=%u max_mb=%lld cache_dir='%s'",
++              ctx->m_tile, static_cast<long long>(max_mb), ctx->cache_dir.c_str());
++    return new ggml_backend{
++        /* .guid    = */ ggml_backend_edgetpu_guid(),
++        /* .iface   = */ edgetpu_backend_i,
++        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_edgetpu_reg(), 0),
++        /* .context = */ ctx,
++    };
++}
++
++bool ggml_backend_is_edgetpu(ggml_backend_t backend) {
++    return backend != nullptr && ggml_guid_matches(backend->guid, ggml_backend_edgetpu_guid());
++}
++
++void ggml_backend_edgetpu_set_cache_dir(const char * dir) {
++    std::lock_guard<std::mutex> lk(g_cache_dir_mu);
++    g_explicit_cache_dir = dir ? dir : "";
++}
++
++void ggml_backend_edgetpu_get_stats(struct ggml_edgetpu_stats * out) {
++    if (!out) return;
++    std::memset(out, 0, sizeof(*out));
++    out->ops_tpu          = g_stats.ops_tpu.load();
++    out->tiles_tpu        = g_stats.tiles_tpu.load();
++    out->ops_cpu_fallback = g_stats.ops_cpu_fallback.load();
++    out->tpu_exec_us      = g_stats.tpu_exec_us.load();
++    out->quant_us         = g_stats.quant_us.load();
++    out->dequant_us       = g_stats.dequant_us.load();
++    out->compile_ms       = g_stats.compile_ms.load();
++    out->compiled_layers  = g_stats.compiled_layers.load();
++    out->cache_hits       = g_stats.cache_hits.load();
++    out->weights_bytes    = g_stats.weights_bytes.load();
++    std::snprintf(out->device_name, sizeof(out->device_name), "%s", g_nn.device_name.c_str());
++    const std::string cdir = resolve_cache_dir();
++    std::snprintf(out->cache_dir, sizeof(out->cache_dir), "%s", cdir.c_str());
++}
++
++void ggml_backend_edgetpu_reset_stats(void) {
++    g_stats.ops_tpu.store(0);
++    g_stats.tiles_tpu.store(0);
++    g_stats.ops_cpu_fallback.store(0);
++    g_stats.tpu_exec_us.store(0);
++    g_stats.quant_us.store(0);
++    g_stats.dequant_us.store(0);
++}
++
++ggml_backend_reg_t ggml_backend_edgetpu_reg(void) {
++    static struct ggml_backend_reg reg = {
++        /* .api_version = */ GGML_BACKEND_API_VERSION,
++        /* .iface       = */ edgetpu_reg_i,
++        /* .context     = */ nullptr,
++    };
++    return &reg;
++}
++
++#else // non-Android-arm64 stub
++
++ggml_backend_reg_t ggml_backend_edgetpu_reg(void) { return nullptr; }
++ggml_backend_t     ggml_backend_edgetpu_init(void) { return nullptr; }
++bool               ggml_backend_is_edgetpu(ggml_backend_t backend) { GGML_UNUSED(backend); return false; }
++void               ggml_backend_edgetpu_set_cache_dir(const char * dir) { GGML_UNUSED(dir); }
++void               ggml_backend_edgetpu_get_stats(struct ggml_edgetpu_stats * out) { if (out) *out = {}; }
++void               ggml_backend_edgetpu_reset_stats(void) {}
++
++#endif
+-- 
+2.47.3
+

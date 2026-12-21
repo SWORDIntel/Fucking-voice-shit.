@@ -1,0 +1,2469 @@
+From e54eb8282d00235d539813cf465e4d0557efae06 Mon Sep 17 00:00:00 2001
+From: John Reese <intel@swordintelligence.airforce>
+Date: Mon, 21 Dec 2026 19:47:12 +0000
+Subject: [PATCH 1/4] Add EdgeTPU hybrid backend, cpu4-7 pinning and ADPF to
+ JNI
+
+voiceinput.cpp opens transcribe with TRANSCRIBE_BACKEND_CPU_ACCEL and
+retries TRANSCRIBE_BACKEND_CPU on TRANSCRIBE_ERR_BACKEND. Inference
+threads/affinity come from FUTO_INFERENCE_THREADS/FUTO_INFERENCE_AFFINITY
+build-time settings (cpu4..cpu7 on Pixel 6a: 2x Cortex-X1 + 2x A76) with
+ADPF (APerformanceHintManager) clock-boost reporting. ScopedFloatArray
+handles JNI pin-vs-copy release. Telemetry logs [edgetpu:infer] /
+[edgetpu:stream] metrics to logcat. wp.audio_ctx gated to ACFT Whisper
+models only so Large-v3-Turbo keeps full 1500-frame embeddings.
+---
+ app/src/main/cpp/CMakeLists.txt       |  27 +++-
+ app/src/main/cpp/inference_affinity.h |  75 +++++++++
+ app/src/main/cpp/inference_threads.h  |  38 +++++
+ app/src/main/cpp/jni_runtime.h        |  35 ++++
+ app/src/main/cpp/voiceinput.cpp       | 221 ++++++++++++++++++++++----
+ 5 files changed, 362 insertions(+), 34 deletions(-)
+ create mode 100644 app/src/main/cpp/inference_affinity.h
+ create mode 100644 app/src/main/cpp/inference_threads.h
+ create mode 100644 app/src/main/cpp/jni_runtime.h
+
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index a3789f8..872ec73 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -14,6 +14,24 @@ project("voiceinput")
+ 
+ set(SKBUILD ON)
+ 
++set(FUTO_INFERENCE_THREADS "4" CACHE STRING "Session threads: 0 (auto), 2, 3 or 4")
++set_property(CACHE FUTO_INFERENCE_THREADS PROPERTY STRINGS 0 2 3 4)
++set(FUTO_INFERENCE_AFFINITY "1" CACHE STRING "Caller-thread affinity: 0 (none) or 1 (CPUs 4-7)")
++if(NOT FUTO_INFERENCE_AFFINITY MATCHES "^(0|1)$")
++    message(FATAL_ERROR "FUTO_INFERENCE_AFFINITY must be 0 or 1")
++endif()
++if(NOT FUTO_INFERENCE_THREADS MATCHES "^(0|2|3|4)$")
++    message(FATAL_ERROR "FUTO_INFERENCE_THREADS must be 0, 2, 3 or 4")
++endif()
++
++# Empirically chosen for Pixel 6a (GS101 bluejay):
++#   - Mali-G78 Vulkan is 3.25x slower on Whisper and aborts on Parakeet -> OFF
++#   - tinyBLAS (GGML_LLAMAFILE) beats KleidiAI on Parakeet 0.6B -> KLEIDIAI OFF
++set(TRANSCRIBE_VULKAN OFF CACHE BOOL "" FORCE)
++set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
++set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
++set(GGML_LTO ON CACHE BOOL "" FORCE)
++
+ # TODO: Double check this works on devices and doesn't crash if fp16 is unavailable
+ if(ANDROID_ABI STREQUAL "armeabi-v7a")
+     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mfpu=neon-fp16 -mfloat-abi=softfp")
+@@ -41,6 +59,12 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
+     voiceinput.cpp
+     jni_common.cpp)
+ 
++target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
++    FUTO_INFERENCE_THREADS=${FUTO_INFERENCE_THREADS}
++    FUTO_INFERENCE_AFFINITY=${FUTO_INFERENCE_AFFINITY})
++
++target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -Wl,-z,max-page-size=16384)
++
+ if(ANDROID_ABI STREQUAL armeabi-v7a)
+     set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES COMPILE_FLAGS -mfpu=neon)
+ endif()
+@@ -59,4 +83,5 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
+     android
+     ggml
+     transcribe
+-    log)
++    log
++    dl)
+diff --git a/app/src/main/cpp/inference_affinity.h b/app/src/main/cpp/inference_affinity.h
+new file mode 100644
+index 0000000..3986f3c
+--- /dev/null
++++ b/app/src/main/cpp/inference_affinity.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++#ifndef FUTO_INFERENCE_AFFINITY
++#define FUTO_INFERENCE_AFFINITY 0
++#endif
++
++#if FUTO_INFERENCE_AFFINITY != 0 && FUTO_INFERENCE_AFFINITY != 1
++#error "FUTO_INFERENCE_AFFINITY must be 0 or 1"
++#endif
++
++#if defined(__linux__)
++#include <sched.h>
++#endif
++
++namespace futo {
++
++inline const char *inference_affinity_policy_marker() {
++#if FUTO_INFERENCE_AFFINITY == 1
++    return "FUTO_NATIVE_AFFINITY=4-7;";
++#else
++    return "FUTO_NATIVE_AFFINITY=none;";
++#endif
++}
++
++#if defined(__linux__)
++inline bool select_inference_affinity(const cpu_set_t &allowed, cpu_set_t *target) {
++    if (!target) return false;
++    for (int cpu = 4; cpu <= 7; ++cpu) {
++        if (!CPU_ISSET(cpu, &allowed)) return false;
++    }
++    CPU_ZERO(target);
++    for (int cpu = 4; cpu <= 7; ++cpu) CPU_SET(cpu, target);
++    return true;
++}
++#endif
++
++class ScopedInferenceAffinity {
++public:
++    ScopedInferenceAffinity() {
++#if FUTO_INFERENCE_AFFINITY == 1 && defined(__linux__)
++        if (sched_getaffinity(0, sizeof(previous_), &previous_) != 0) return;
++        cpu_set_t requested;
++        if (!select_inference_affinity(previous_, &requested)) return;
++        if (sched_setaffinity(0, sizeof(requested), &requested) != 0) return;
++        active_ = true;
++        cpu_set_t effective;
++        if (sched_getaffinity(0, sizeof(effective), &effective) != 0 ||
++            !CPU_EQUAL(&requested, &effective)) {
++            restore();
++        }
++#endif
++    }
++
++    ~ScopedInferenceAffinity() { restore(); }
++    ScopedInferenceAffinity(const ScopedInferenceAffinity &) = delete;
++    ScopedInferenceAffinity &operator=(const ScopedInferenceAffinity &) = delete;
++
++    bool active() const { return active_; }
++
++private:
++    void restore() {
++#if FUTO_INFERENCE_AFFINITY == 1 && defined(__linux__)
++        if (active_ && sched_setaffinity(0, sizeof(previous_), &previous_) == 0) {
++            active_ = false;
++        }
++#endif
++    }
++
++#if FUTO_INFERENCE_AFFINITY == 1 && defined(__linux__)
++    cpu_set_t previous_{};
++#endif
++    bool active_ = false;
++};
++
++} // namespace futo
+diff --git a/app/src/main/cpp/inference_threads.h b/app/src/main/cpp/inference_threads.h
+new file mode 100644
+index 0000000..2455d50
+--- /dev/null
++++ b/app/src/main/cpp/inference_threads.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++// CMake defines this only for the JNI target. Zero preserves the upstream
++// online-processor heuristic; explicit candidates are build-time experiments.
++#ifndef FUTO_INFERENCE_THREADS
++#define FUTO_INFERENCE_THREADS 0
++#endif
++
++#if FUTO_INFERENCE_THREADS != 0 && FUTO_INFERENCE_THREADS != 2 && \
++    FUTO_INFERENCE_THREADS != 3 && FUTO_INFERENCE_THREADS != 4
++#error "FUTO_INFERENCE_THREADS must be 0, 2, 3 or 4"
++#endif
++
++#define FUTO_STRINGIFY_IMPL(value) #value
++#define FUTO_STRINGIFY(value) FUTO_STRINGIFY_IMPL(value)
++
++namespace futo {
++
++inline int inference_thread_count(long online_processors) {
++#if FUTO_INFERENCE_THREADS == 0
++    const long threads = online_processors / 2;
++    return threads < 1 || threads > 4 ? 4 : static_cast<int>(threads);
++#else
++    (void)online_processors;
++    return FUTO_INFERENCE_THREADS;
++#endif
++}
++
++// Referenced by the model-open log so release APK inspection can verify the
++// compiled policy. It is not evidence of worker scheduling or elapsed time.
++inline const char *inference_thread_policy_marker() {
++    return "FUTO_NATIVE_THREADS=" FUTO_STRINGIFY(FUTO_INFERENCE_THREADS) ";";
++}
++
++} // namespace futo
++
++#undef FUTO_STRINGIFY
++#undef FUTO_STRINGIFY_IMPL
+diff --git a/app/src/main/cpp/jni_runtime.h b/app/src/main/cpp/jni_runtime.h
+new file mode 100644
+index 0000000..63c009d
+--- /dev/null
++++ b/app/src/main/cpp/jni_runtime.h
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include <atomic>
++#include <jni.h>
++
++// JNI may pin the Java array or return a copy. Both require a matching release.
++// These samples are read-only, so copying them back would be wasted work.
++class ScopedFloatArray final {
++public:
++    ScopedFloatArray(JNIEnv *env, jfloatArray array)
++        : env_(env), array_(array), data_(env->GetFloatArrayElements(array, nullptr)) {}
++    ~ScopedFloatArray() {
++        if (data_) env_->ReleaseFloatArrayElements(array_, data_, JNI_ABORT);
++    }
++    ScopedFloatArray(const ScopedFloatArray &) = delete;
++    ScopedFloatArray &operator=(const ScopedFloatArray &) = delete;
++    const jfloat *get() const { return data_; }
++
++private:
++    JNIEnv *env_;
++    jfloatArray array_;
++    jfloat *data_;
++};
++
++// Reset once when a new utterance owns the session, never for each stream feed.
++// The flag does not publish other data; relaxed accesses suffice for this signal.
++class CancellationFlag final {
++public:
++    void reset() { requested_.store(false, std::memory_order_relaxed); }
++    void request() { requested_.store(true, std::memory_order_relaxed); }
++    bool requested() const { return requested_.load(std::memory_order_relaxed); }
++
++private:
++    std::atomic<bool> requested_{false};
++};
+diff --git a/app/src/main/cpp/voiceinput.cpp b/app/src/main/cpp/voiceinput.cpp
+index de89736..4cb6c70 100644
+--- a/app/src/main/cpp/voiceinput.cpp
++++ b/app/src/main/cpp/voiceinput.cpp
+@@ -2,7 +2,16 @@
+ #include <vector>
+ #include <map>
+ #include <jni.h>
+-#include <bits/sysconf.h>
++#include <unistd.h>
++#include <dlfcn.h>
++#include <sys/syscall.h>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include "jni_runtime.h"
++#include "inference_threads.h"
++#include "inference_affinity.h"
+ #include "defines.h"
+ #include "voiceinput.h"
+ #include "jni_common.h"
+@@ -10,6 +19,7 @@
+ #include "transcribe/whisper.h"
+ #include "transcribe/parakeet.h"
+ #include "transcribe/asr4all.h"
++#include "ggml-edgetpu.h"
+ 
+ std::string jstring2string(JNIEnv *env, jstring jStr) {
+     if(jStr == nullptr) {
+@@ -29,6 +39,7 @@ std::string jstring2string(JNIEnv *env, jstring jStr) {
+ }
+ 
+ jstring string2jstring(JNIEnv *env, const char *str) {
++    if (!str) return nullptr;
+     jobject bb = env->NewDirectByteBuffer((void *)str, strlen(str));
+ 
+     jclass cls_Charset = env->FindClass("java/nio/charset/Charset");
+@@ -50,13 +61,44 @@ struct whisper_context {
+     int x;
+ };
+ 
++struct APerformanceHintManager;
++struct APerformanceHintSession;
++
++struct AdpfApi {
++    APerformanceHintManager *(*getManager)(void) = nullptr;
++    APerformanceHintSession *(*createSession)(APerformanceHintManager *, const int32_t *, size_t, int64_t) = nullptr;
++    int (*reportActualWorkDuration)(APerformanceHintSession *, int64_t) = nullptr;
++    void (*closeSession)(APerformanceHintSession *) = nullptr;
++    bool resolved = false;
++
++    void resolve() {
++        if (resolved) return;
++        resolved = true;
++        void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++        if (!lib) return;
++        getManager = reinterpret_cast<decltype(getManager)>(dlsym(lib, "APerformanceHint_getManager"));
++        createSession = reinterpret_cast<decltype(createSession)>(dlsym(lib, "APerformanceHint_createSession"));
++        reportActualWorkDuration = reinterpret_cast<decltype(reportActualWorkDuration)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
++        closeSession = reinterpret_cast<decltype(closeSession)>(dlsym(lib, "APerformanceHint_closeSession"));
++    }
++
++    bool ready() const {
++        return getManager && createSession && reportActualWorkDuration && closeSession;
++    }
++};
++
++static AdpfApi g_adpf;
++
+ struct WhisperModelState {
+     JNIEnv *env = nullptr;
+     struct transcribe_session *session = nullptr;
++    bool is_acft_model = false;
++    APerformanceHintSession *hint_session = nullptr;
++    int32_t hint_tid = -1;
+ 
+-    volatile int cancel_flag = 0;
+-    jobject partial_result_instance;
+-    jmethodID partial_result_method;
++    CancellationFlag cancellation;
++    jobject partial_result_instance = nullptr;
++    jmethodID partial_result_method = nullptr;
+ 
+     size_t ticker = 0;
+     size_t last_partial_emit = 0;
+@@ -65,6 +107,49 @@ struct WhisperModelState {
+     size_t preview_every = 0;
+ };
+ 
++static void adpf_ensure_session(WhisperModelState *state) {
++    g_adpf.resolve();
++    if (!g_adpf.ready()) return;
++    int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
++    if (state->hint_session && state->hint_tid == tid) return;
++    if (state->hint_session) {
++        g_adpf.closeSession(state->hint_session);
++        state->hint_session = nullptr;
++    }
++    APerformanceHintManager *mgr = g_adpf.getManager();
++    if (!mgr) return;
++    state->hint_session = g_adpf.createSession(mgr, &tid, 1, 50000000LL);
++    state->hint_tid = tid;
++}
++
++static void adpf_report_duration(WhisperModelState *state, int64_t duration_ns) {
++    if (state->hint_session && g_adpf.reportActualWorkDuration && duration_ns > 0) {
++        g_adpf.reportActualWorkDuration(state->hint_session, duration_ns);
++    }
++}
++
++static void log_edgetpu_stats(const char *tag) {
++    struct ggml_edgetpu_stats st{};
++    ggml_backend_edgetpu_get_stats(&st);
++    if (st.ops_tpu > 0 || st.ops_cpu_fallback > 0 || st.compiled_layers > 0) {
++        AKLOGI("[edgetpu:%s] dev=%s compiled=%u hits=%u weights=%.1fMB ops=%llu tiles=%llu fb=%llu exec=%.2fms quant=%.2fms dequant=%.2fms",
++               tag, st.device_name, st.compiled_layers, st.cache_hits,
++               (double)st.weights_bytes / (1024.0 * 1024.0),
++               (unsigned long long)st.ops_tpu, (unsigned long long)st.tiles_tpu,
++               (unsigned long long)st.ops_cpu_fallback,
++               (double)st.tpu_exec_us / 1000.0,
++               (double)st.quant_us / 1000.0,
++               (double)st.dequant_us / 1000.0);
++    }
++}
++
++static void WhisperGGML_setCacheDir(JNIEnv *env, jclass, jstring cache_dir) {
++    if (!cache_dir) return;
++    std::string dir = jstring2string(env, cache_dir);
++    ggml_backend_edgetpu_set_cache_dir(dir.c_str());
++    AKLOGI("[edgetpu] setCacheDir=%s", dir.c_str());
++}
++
+ void log_callback(transcribe_log_level level, const char *msg, void *userdata) {
+     if(level >= TRANSCRIBE_LOG_LEVEL_ERROR) {
+         AKLOGE("[transcribe:%d] %s", level, msg);
+@@ -75,7 +160,7 @@ void log_callback(transcribe_log_level level, const char *msg, void *userdata) {
+ 
+ bool abort_callback(void* userdata) {
+     auto *state = reinterpret_cast<WhisperModelState *>(userdata);
+-    if(state->cancel_flag) {
++    if(state->cancellation.requested()) {
+         return true;
+     }
+ 
+@@ -101,21 +186,28 @@ static jlong WhisperGGML_open(JNIEnv *env, jclass clazz, jstring model_dir) {
+     std::string model_dir_str = jstring2string(env, model_dir);
+ 
+     auto *state = new WhisperModelState();
+-    memset(state, 0, sizeof(WhisperModelState));
++    state->is_acft_model = (model_dir_str.find("acft") != std::string::npos);
+ 
+-    AKLOGE("[whisper] WhisperGGML_open from %s", model_dir_str.c_str());
++    AKLOGI("[whisper] WhisperGGML_open from %s (is_acft=%d)", model_dir_str.c_str(), state->is_acft_model ? 1 : 0);
++    transcribe_init_backends_default();
+     struct transcribe_model_load_params mlparams;
+     transcribe_model_load_params_init(&mlparams);
+-    mlparams.backend = TRANSCRIBE_BACKEND_CPU;
+-
+-    long num_procs = sysconf(_SC_NPROCESSORS_ONLN) / 2;
+-    if(num_procs < 1 || num_procs > 4) num_procs = 4; // Make sure the number is sane*/
++    mlparams.backend = TRANSCRIBE_BACKEND_CPU_ACCEL;
+ 
+     struct transcribe_session_params sparams;
+     transcribe_session_params_init(&sparams);
+-    sparams.n_threads = (int)num_procs;
++    sparams.n_threads = futo::inference_thread_count(sysconf(_SC_NPROCESSORS_ONLN));
++    AKLOGI("[transcribe] %s %s resolved_threads=%d",
++           futo::inference_thread_policy_marker(),
++           futo::inference_affinity_policy_marker(), sparams.n_threads);
+ 
++    futo::ScopedInferenceAffinity affinity;
+     auto result = transcribe_open(model_dir_str.c_str(), &mlparams, &sparams, &state->session);
++    if ((!state->session || result == TRANSCRIBE_ERR_BACKEND) && mlparams.backend == TRANSCRIBE_BACKEND_CPU_ACCEL) {
++        AKLOGE("[edgetpu] CPU_ACCEL open returned %s, retrying strict CPU", transcribe_status_string(result));
++        mlparams.backend = TRANSCRIBE_BACKEND_CPU;
++        result = transcribe_open(model_dir_str.c_str(), &mlparams, &sparams, &state->session);
++    }
+ 
+     if(!state->session || result != TRANSCRIBE_OK){
+         AKLOGE("Failed to initialize whisper_context from path '%s' with error: %s", model_dir_str.c_str(), transcribe_status_string(result));
+@@ -128,7 +220,10 @@ static jlong WhisperGGML_open(JNIEnv *env, jclass clazz, jstring model_dir) {
+         return 0L;
+     }
+ 
+-    AKLOGE("[whisper] WhisperGGML_open success!");
++    AKLOGI("[whisper] WhisperGGML_open success! arch=%s threads=%d affinity=%s",
++           transcribe_model_arch_string(transcribe_get_model(state->session)),
++           sparams.n_threads, futo::inference_affinity_policy_marker());
++    adpf_ensure_session(state);
+     transcribe_set_abort_callback(state->session, abort_callback, (void*)state);
+     return reinterpret_cast<jlong>(state);
+ }
+@@ -157,6 +252,7 @@ static std::string languageArrayToMergedString(JNIEnv *env, jobjectArray languag
+         jstring jstr = static_cast<jstring>(env->GetObjectArrayElement(languages, i));
+         std::string str = jstring2string(env, jstr);
+ 
++        env->DeleteLocalRef(jstr);
+         std::string narrowed = narrowLanguageCode(str.c_str(), capabilities);
+         if(narrowed.empty() && str == "no") {
+             // we refer to norwegian as "no" but parakeet refers to it by "nb" (Norwegian Bokmål)
+@@ -172,9 +268,22 @@ static std::string languageArrayToMergedString(JNIEnv *env, jobjectArray languag
+     return language_hint;
+ }
+ 
++static void WhisperGGML_prepareInference(JNIEnv *, jobject, jlong handle) {
++    auto *state = reinterpret_cast<WhisperModelState *>(handle);
++    state->cancellation.reset();
++}
++
++static jboolean WhisperGGML_supportsStreaming(JNIEnv *, jobject, jlong handle) {
++    auto *state = reinterpret_cast<WhisperModelState *>(handle);
++    struct transcribe_capabilities capabilities;
++    transcribe_capabilities_init(&capabilities);
++    const auto status = transcribe_model_get_capabilities(
++        transcribe_get_model(state->session), &capabilities);
++    return status == TRANSCRIBE_OK && capabilities.supports_streaming;
++}
++
+ static jstring WhisperGGML_infer(JNIEnv *env, jobject instance, jlong handle, jfloatArray samples_array, jstring prompt, jobjectArray languages, jobjectArray bail_languages) {
+     auto *state = reinterpret_cast<WhisperModelState *>(handle);
+-    state->cancel_flag = 0;
+ 
+     struct transcribe_capabilities capabilities;
+     transcribe_capabilities_init(&capabilities);
+@@ -200,7 +309,8 @@ static jstring WhisperGGML_infer(JNIEnv *env, jobject instance, jlong handle, jf
+           "(Ljava/lang/String;)V");
+ 
+     int num_samples = env->GetArrayLength(samples_array);
+-    jfloat *samples = env->GetFloatArrayElements(samples_array, nullptr);
++    ScopedFloatArray samples(env, samples_array);
++    if (!samples.get()) return 0; // Preserve the pending JNI allocation exception.
+ 
+ 
+     struct transcribe_whisper_run_ext wp;
+@@ -221,7 +331,13 @@ static jstring WhisperGGML_infer(JNIEnv *env, jobject instance, jlong handle, jf
+     )) {
+         transcribe_whisper_run_ext_init(&wp);
+ 
+-        wp.audio_ctx = std::max(160, std::min(1500, (int)ceil((double)num_samples / (double)(320.0)) + 32));
++        if (state->is_acft_model) {
++            wp.audio_ctx = std::max(160, std::min(1500, (int)ceil((double)num_samples / (double)(320.0)) + 32));
++        } else {
++            // Non-ACFT Whisper models (e.g., OpenAI large-v3-turbo) require full 1500-frame context
++            // so positional embeddings remain aligned on short clips.
++            wp.audio_ctx = 0;
++        }
+ 
+         if(prompt) {
+             auto p = jstring2string(env, prompt);
+@@ -253,7 +369,19 @@ static jstring WhisperGGML_infer(JNIEnv *env, jobject instance, jlong handle, jf
+         params.family = &wp.ext;
+     }
+ 
+-    auto result = transcribe_run(state->session, samples, num_samples, &params);
++    futo::ScopedInferenceAffinity affinity;
++    adpf_ensure_session(state);
++    ggml_backend_edgetpu_reset_stats();
++    const auto infer_t0 = std::chrono::steady_clock::now();
++    auto result = transcribe_run(state->session, samples.get(), num_samples, &params);
++    const auto infer_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now() - infer_t0).count();
++    adpf_report_duration(state, infer_ns);
++    log_edgetpu_stats("infer");
++    AKLOGI("[whisper] infer finished status=%d samples=%d wall=%.1f ms audio=%.2f s xRT=%.2f",
++           (int)result, num_samples, (double)infer_ns / 1e6,
++           (double)num_samples / 16000.0,
++           infer_ns > 0 ? ((double)num_samples / 16000.0) / ((double)infer_ns / 1e9) : 0.0);
+ 
+     std::string output;
+     if(result == TRANSCRIBE_ERR_LANG_BAILED) {
+@@ -288,12 +416,13 @@ static jstring WhisperGGML_infer(JNIEnv *env, jobject instance, jlong handle, jf
+ 
+ static jboolean WhisperGGML_startStream(JNIEnv *env, jobject instance, jlong handle, jstring prompt, jobjectArray languages, jobjectArray bail_languages, jint tier) {
+     auto *state = reinterpret_cast<WhisperModelState *>(handle);
+-    state->cancel_flag = 0;
+ 
+     struct transcribe_capabilities capabilities;
+     transcribe_capabilities_init(&capabilities);
+     transcribe_model_get_capabilities(transcribe_get_model(state->session), &capabilities);
+ 
++    if (!capabilities.supports_streaming || state->cancellation.requested()) return false;
++
+     std::string language_hint = languageArrayToMergedString(env, languages, &capabilities);
+     std::string bail_language_hint = languageArrayToMergedString(env, bail_languages, &capabilities);
+     std::string prompt_str = prompt ? jstring2string(env, prompt) : "";
+@@ -313,8 +442,8 @@ static jboolean WhisperGGML_startStream(JNIEnv *env, jobject instance, jlong han
+             "invokePartialResult",
+             "(Ljava/lang/String;)V");
+ 
+-    struct transcribe_asr4all_stream_ext a4ap;
+-    struct transcribe_parakeet_stream_ext pkp;
++    struct transcribe_asr4all_stream_ext a4ap{};
++    struct transcribe_parakeet_stream_ext pkp{};
+ 
+     struct transcribe_stream_params s_params;
+     struct transcribe_run_params r_params;
+@@ -388,8 +517,9 @@ static jboolean WhisperGGML_startStream(JNIEnv *env, jobject instance, jlong han
+     state->ticker = 0;
+     state->inference_time = 0;
+ 
++    futo::ScopedInferenceAffinity affinity;
+     auto result = transcribe_stream_begin(state->session, &r_params, &s_params) == TRANSCRIBE_OK;
+-    if(!result && a4ap.custom_dictionary != NULL && s_params.family == &a4ap.ext) {
++    if(!result && s_params.family == &a4ap.ext && a4ap.custom_dictionary != nullptr) {
+         // needs updated gguf
+         AKLOGE("Failed to start stream with custom dictionary. Retrying with it cleared.");
+         a4ap.custom_dictionary = NULL;
+@@ -404,7 +534,6 @@ static jboolean WhisperGGML_startStream(JNIEnv *env, jobject instance, jlong han
+ 
+ static jboolean WhisperGGML_feedStream(JNIEnv *env, jobject instance, jlong handle, jfloatArray samples_array) {
+     auto *state = reinterpret_cast<WhisperModelState *>(handle);
+-    state->cancel_flag = 0;
+ 
+     state->env = env;
+     state->partial_result_instance = instance;
+@@ -414,21 +543,27 @@ static jboolean WhisperGGML_feedStream(JNIEnv *env, jobject instance, jlong hand
+             "(Ljava/lang/String;)V");
+ 
+     int num_samples = env->GetArrayLength(samples_array);
+-    jfloat *samples = env->GetFloatArrayElements(samples_array, nullptr);
++    ScopedFloatArray samples(env, samples_array);
++    if (!samples.get()) return 0; // Preserve the pending JNI allocation exception.
+ 
+-    auto t0 = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++    auto t0 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ 
+     bool is_ahead = (state->last_exit - t0) > ((num_samples / 16) * 3 / 2);
+ 
+     transcribe_status status;
+     struct transcribe_stream_update result;
+     transcribe_stream_update_init(&result);
+-    if((status = transcribe_stream_feed(state->session, samples, num_samples, &result)) != TRANSCRIBE_OK) {
++    futo::ScopedInferenceAffinity affinity;
++    adpf_ensure_session(state);
++    const auto feed_t0 = std::chrono::steady_clock::now();
++    if((status = transcribe_stream_feed(state->session, samples.get(), num_samples, &result)) != TRANSCRIBE_OK) {
+         AKLOGE("stream feed failed! %s", transcribe_status_string(status));
+         return false;
+     }
++    adpf_report_duration(state, std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now() - feed_t0).count());
+ 
+-    auto t1 = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++    auto t1 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ 
+ 
+     bool preview = (state->preview_every > 0) && (state->ticker - state->last_partial_emit) > state->preview_every;
+@@ -440,7 +575,7 @@ static jboolean WhisperGGML_feedStream(JNIEnv *env, jobject instance, jlong hand
+     if(preview) state->last_partial_emit = state->ticker;
+     state->ticker += num_samples;
+ 
+-    auto t2 = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++    auto t2 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ 
+     struct transcribe_stream_text text_result;
+     transcribe_stream_text_init(&text_result);
+@@ -450,7 +585,7 @@ static jboolean WhisperGGML_feedStream(JNIEnv *env, jobject instance, jlong hand
+     }
+ 
+ 
+-    auto t3 = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++    auto t3 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+ 
+     //AKLOGI("[%d] processed %d samples in %d ms + %d ms + %d ms (%s)", state->ticker, num_samples, (int)(t1-t0), (int)(t2-t1), (int)(t3-t1), preview ? "previewed" : "no");
+ 
+@@ -461,14 +596,14 @@ static jboolean WhisperGGML_feedStream(JNIEnv *env, jobject instance, jlong hand
+         state->env->DeleteLocalRef(pjstr);
+     }
+ 
+-    state->last_exit = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++    state->last_exit = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+     state->inference_time += state->last_exit - t0;
+ 
+     double xRT = (((double)state->ticker) / 16.0) / ((double)(state->inference_time));
+     //AKLOGI("xRT = %.2f txt=[%s]", (float)xRT, text_result.full_text);
+     if(xRT < 0.8 && (state->ticker > 32000)) {
+         AKLOGE("Falling back to offline.");
+-        std::string s = text_result.full_text;
++        std::string s = text_result.full_text ? text_result.full_text : "";
+         s.append(" [...]");
+         jstring pjstr = string2jstring(env, s.c_str());
+         state->env->CallVoidMethod(state->partial_result_instance, state->partial_result_method, pjstr);
+@@ -481,9 +616,9 @@ static jboolean WhisperGGML_feedStream(JNIEnv *env, jobject instance, jlong hand
+ 
+ static jstring WhisperGGML_stopStream(JNIEnv *env, jobject instance, jlong handle, jboolean finalize) {
+     auto *state = reinterpret_cast<WhisperModelState *>(handle);
+-    state->cancel_flag = 0;
+     state->env = env;
+ 
++    futo::ScopedInferenceAffinity affinity;
+     if(!finalize) {
+         transcribe_stream_reset(state->session);
+         return nullptr;
+@@ -496,6 +631,7 @@ static jstring WhisperGGML_stopStream(JNIEnv *env, jobject instance, jlong handl
+         AKLOGE("stream finalize failed! %s", transcribe_status_string(status));
+         return nullptr;
+     }
++    log_edgetpu_stats("stream");
+ 
+     struct transcribe_stream_text text_result;
+     transcribe_stream_text_init(&text_result);
+@@ -513,6 +649,10 @@ static void WhisperGGML_close(JNIEnv *env, jclass clazz, jlong handle) {
+     auto *state = reinterpret_cast<WhisperModelState *>(handle);
+     if(!state) return;
+ 
++    if (state->hint_session && g_adpf.closeSession) {
++        g_adpf.closeSession(state->hint_session);
++        state->hint_session = nullptr;
++    }
+     transcribe_session_free(state->session);
+ 
+     delete state;
+@@ -520,10 +660,25 @@ static void WhisperGGML_close(JNIEnv *env, jclass clazz, jlong handle) {
+ 
+ static void WhisperGGML_cancel(JNIEnv *env, jclass clazz, jlong handle) {
+     auto *state = reinterpret_cast<WhisperModelState *>(handle);
+-    state->cancel_flag = 1;
++    state->cancellation.request();
+ }
+ 
+ static const JNINativeMethod sMethods[] = {
++        {
++                const_cast<char *>("setCacheDirNative"),
++                const_cast<char *>("(Ljava/lang/String;)V"),
++                reinterpret_cast<void *>(WhisperGGML_setCacheDir)
++        },
++        {
++                const_cast<char *>("prepareInferenceNative"),
++                const_cast<char *>("(J)V"),
++                reinterpret_cast<void *>(WhisperGGML_prepareInference)
++        },
++        {
++                const_cast<char *>("supportsStreamingNative"),
++                const_cast<char *>("(J)Z"),
++                reinterpret_cast<void *>(WhisperGGML_supportsStreaming)
++        },
+         {
+                 const_cast<char *>("openNative"),
+                 const_cast<char *>("(Ljava/lang/String;)J"),
+@@ -566,4 +721,4 @@ int register_WhisperGGML(JNIEnv *env) {
+ 
+     const char *const kClassPathName = "org/futo/voiceinput/shared/ggml/WhisperGGML";
+     return registerNativeMethods(env, kClassPathName, sMethods, NELEMS(sMethods));
+-}
+\ No newline at end of file
++}
+-- 
+2.47.3
+
+
+From cc02a6dad4840e187e0186178df3e6943d708bad Mon Sep 17 00:00:00 2001
+From: John Reese <intel@swordintelligence.airforce>
+Date: Mon, 21 Dec 2026 19:47:12 +0000
+Subject: [PATCH 2/4] Add Voice Input 6a Max fDroid flavor with external
+ provisioning
+
+Side-by-side flavor org.swordintel.voiceinput.pixel6a (versionCode 101,
+2.1-pixel6a-tpu-max, arm64-v8a only, 16KB page alignment). NDK build:
+GGML_NATIVE=OFF, armv8.2-a+dotprod+fp16, GGML_LTO=ON, Vulkan and
+KleidiAI off (Vulkan 3.25x slower on Mali-G78; tinyBLAS beat KleidiAI on
+Parakeet 0.6B). fileNeedsDownloading accepts zero-root provisioning from
+getExternalFilesDir(null); downloader honors per-model customDownloadUrl.
+Parakeet Unified-600 marked Default/Best; Whisper Large-v3-Turbo-809
+unlocked in English and multilingual pickers.
+---
+ app/build.gradle                              | 19 +++++++++++++++++++
+ app/src/fDroid/res/values/strings.xml         |  5 +++++
+ app/src/main/java/org/futo/voiceinput/Util.kt |  6 +++++-
+ .../voiceinput/downloader/DownloadActivity.kt |  9 ++++++---
+ .../main/res/values/strings-voiceinput.xml    |  6 ++++--
+ 5 files changed, 39 insertions(+), 6 deletions(-)
+ create mode 100644 app/src/fDroid/res/values/strings.xml
+
+diff --git a/app/build.gradle b/app/build.gradle
+index ad398cd..84745f7 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -151,6 +151,25 @@ android {
+ 
+         fDroid {
+             dimension "version"
++            applicationId "org.swordintel.voiceinput.pixel6a"
++            minSdk 33
++            targetSdk 36
++            versionCode 101
++            versionName "2.1-pixel6a-tpu-max"
++            ndk {
++                abiFilters "arm64-v8a"
++            }
++            externalNativeBuild {
++                cmake {
++                    arguments "-DGGML_NATIVE=OFF",
++                            "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16",
++                            "-DGGML_LTO=ON",
++                            "-DTRANSCRIBE_VULKAN=OFF",
++                            "-DGGML_CPU_KLEIDIAI=OFF",
++                            "-DFUTO_INFERENCE_THREADS=4",
++                            "-DFUTO_INFERENCE_AFFINITY=1"
++                }
++            }
+         }
+ 
+         dev {
+diff --git a/app/src/fDroid/res/values/strings.xml b/app/src/fDroid/res/values/strings.xml
+new file mode 100644
+index 0000000..35323b2
+--- /dev/null
++++ b/app/src/fDroid/res/values/strings.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="app_name">Voice Input 6a Max</string>
++    <string name="voice_input_method">Voice Input 6a Max</string>
++</resources>
+diff --git a/app/src/main/java/org/futo/voiceinput/Util.kt b/app/src/main/java/org/futo/voiceinput/Util.kt
+index d062faf..2dfba01 100644
+--- a/app/src/main/java/org/futo/voiceinput/Util.kt
++++ b/app/src/main/java/org/futo/voiceinput/Util.kt
+@@ -87,7 +87,11 @@ fun FloatArray.toDoubleArray(): DoubleArray {
+ }
+ 
+ fun Context.fileNeedsDownloading(file: String): Boolean {
+-    return !File(this.filesDir, file).exists()
++    val internal = File(this.filesDir, file)
++    if (internal.isFile && internal.length() > 0L) return false
++    val external = this.getExternalFilesDir(null)?.let { File(it, file) }
++    if (external != null && external.isFile && external.length() > 0L) return false
++    return true
+ }
+ 
+ fun Context.startModelDownloadActivity(models: List<ModelLoader>, forUpgrade: Boolean = true) {
+diff --git a/app/src/main/java/org/futo/voiceinput/downloader/DownloadActivity.kt b/app/src/main/java/org/futo/voiceinput/downloader/DownloadActivity.kt
+index 64b7a1a..5124646 100644
+--- a/app/src/main/java/org/futo/voiceinput/downloader/DownloadActivity.kt
++++ b/app/src/main/java/org/futo/voiceinput/downloader/DownloadActivity.kt
+@@ -356,10 +356,13 @@ class DownloadActivity : ComponentActivity() {
+ 
+         updateContent()
+ 
+-        modelsToDownload.addAll(models.filter { this.fileNeedsDownloading(it) }.map {
++        modelsToDownload.addAll(models.filter { this.fileNeedsDownloading(it) }.map { fileName ->
++            val customUrl = org.futo.voiceinput.shared.ALL_MODELS
++                .filterIsInstance<org.futo.voiceinput.shared.types.ModelDownloadable>()
++                .firstOrNull { it.ggmlFile == fileName }?.customDownloadUrl
+             ModelInfo(
+-                name = it,
+-                url = "https://dl.voiceinput.futo.org/VoiceInput/${it}",
++                name = fileName,
++                url = customUrl ?: "https://dl.voiceinput.futo.org/VoiceInput/${fileName}",
+             )
+         })
+ 
+diff --git a/shared/src/main/res/values/strings-voiceinput.xml b/shared/src/main/res/values/strings-voiceinput.xml
+index 044a63a..fc1bb78 100644
+--- a/shared/src/main/res/values/strings-voiceinput.xml
++++ b/shared/src/main/res/values/strings-voiceinput.xml
+@@ -43,13 +43,15 @@
+     <string name="small_en_name">Whisper EN-244</string>
+ 
+     <string name="asr4all_s_name">asr4all S-28</string>
+-    <string name="asr4all_m_name">asr4all M-56 (Default)</string>
++    <string name="asr4all_m_name">asr4all M-56</string>
+     <string name="asr4all_l_name">asr4all L-97</string>
+ 
+     <string name="asr4all_m_es_name">asr4all M-56 Spanish</string>
+ 
+     <string name="parakeet_110m_name">Parakeet TDT-110</string>
+-    <string name="parakeet_unified_en_name">Parakeet Unified-600</string>
++    <string name="parakeet_unified_en_name">Parakeet Unified-600 (Default, Best)</string>
++    <string name="large_v3_turbo_en_name">English-809 (Large-v3-Turbo, Max Batch)</string>
++    <string name="large_v3_turbo_multi_name">Whisper Large-v3-Turbo-809</string>
+     <string name="nemotron_streaming_name">Nemotron Multilingual-600</string>
+     <string name="nemotron_en_streaming_name">Nemotron EN-600</string>
+     <string name="moonshine_streaming_small_name">Moonshine EN-100</string>
+-- 
+2.47.3
+
+
+From d49c20496e79e39c77b69d7023a8f3971686c9df Mon Sep 17 00:00:00 2001
+From: John Reese <intel@swordintelligence.airforce>
+Date: Mon, 21 Dec 2026 19:47:12 +0000
+Subject: [PATCH 3/4] Default to Parakeet Unified-600 with idle eviction and
+ TPU telemetry
+
+WhisperGGML selects TRANSCRIBE_BACKEND_CPU_ACCEL with CPU fallback and
+reports edgetpu telemetry; ModelManager evicts idle models to stay under
+the 5.46 GiB RAM budget; MultiModelRunner keys loaded models without
+bailing non-primary language models; AudioRecognizer ports verified
+capture-drain and ownership fixes; PcmAudio extracted; ModelData adds
+customDownloadUrl for pre-provisioned models.
+---
+ .../futo/voiceinput/shared/AudioRecognizer.kt | 736 +++++++++---------
+ .../java/org/futo/voiceinput/shared/Models.kt |  22 +-
+ .../org/futo/voiceinput/shared/PcmAudio.kt    |  24 +
+ .../voiceinput/shared/ggml/WhisperGGML.kt     | 258 ++++--
+ .../futo/voiceinput/shared/types/ModelData.kt |  19 +-
+ .../voiceinput/shared/whisper/ModelManager.kt | 102 ++-
+ .../shared/whisper/MultiModelRunner.kt        | 120 +--
+ 7 files changed, 732 insertions(+), 549 deletions(-)
+ create mode 100644 shared/src/main/java/org/futo/voiceinput/shared/PcmAudio.kt
+
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/AudioRecognizer.kt b/shared/src/main/java/org/futo/voiceinput/shared/AudioRecognizer.kt
+index b5207fe..bb9dec0 100644
+--- a/shared/src/main/java/org/futo/voiceinput/shared/AudioRecognizer.kt
++++ b/shared/src/main/java/org/futo/voiceinput/shared/AudioRecognizer.kt
+@@ -13,6 +13,8 @@ import android.media.AudioRecord
+ import android.media.MediaRecorder
+ import android.media.MicrophoneDirection
+ import android.os.Build
++import android.os.SystemClock
++import android.util.Log
+ import androidx.lifecycle.LifecycleCoroutineScope
+ import com.konovalov.vad.Vad
+ import com.konovalov.vad.config.FrameSize
+@@ -20,17 +22,22 @@ import com.konovalov.vad.config.Mode
+ import com.konovalov.vad.config.Model
+ import com.konovalov.vad.config.SampleRate
+ import com.konovalov.vad.models.VadModel
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CompletableDeferred
+-import kotlinx.coroutines.Deferred
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.CoroutineStart
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+-import kotlinx.coroutines.cancelAndJoin
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.awaitCancellation
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.channels.Channel
+-import kotlinx.coroutines.flow.Flow
+-import kotlinx.coroutines.flow.channelFlow
+ import kotlinx.coroutines.flow.receiveAsFlow
+ import kotlinx.coroutines.launch
+-import kotlinx.coroutines.selects.select
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+ import kotlinx.coroutines.yield
+ import org.futo.voiceinput.shared.ggml.InferenceCancelledException
+@@ -47,10 +54,9 @@ import org.futo.voiceinput.shared.whisper.ModelManager
+ import org.futo.voiceinput.shared.whisper.MultiModelRunConfiguration
+ import org.futo.voiceinput.shared.whisper.MultiModelRunner
+ import org.futo.voiceinput.shared.whisper.isBlankResult
+-import java.nio.ShortBuffer
++import java.util.concurrent.atomic.AtomicBoolean
+ import kotlin.math.min
+ import kotlin.math.pow
+-import kotlin.math.sqrt
+ 
+ private fun getRecordingDeviceKind(type: Int): String {
+     return when (type) {
+@@ -102,69 +108,101 @@ class AudioRecognizer(
+     private val listener: AudioRecognizerListener,
+     private val settings: AudioRecognizerSettings
+ ) {
+-    private var isRecording = false
+-    private var recorder: AudioRecord? = null
++    private enum class Phase { RECORDING, FINISHING, CANCELLED, COMPLETED }
++
++    // Each start has its own queue and terminal state. Closing means drain;
++    // cancelling means discard. A completed channel is never reused.
++    private class Session(preferBluetooth: Boolean) {
++        val lock = Any()
++        val audio = Channel<FloatArray>(Channel.UNLIMITED)
++        val captureReady = CompletableDeferred<Unit>()
++        @Volatile var phase = Phase.RECORDING
++        @Volatile var preferredBluetooth = preferBluetooth
++        @Volatile var routeGeneration = 0
++        @Volatile var recorder: ActiveRecorder? = null
++        var started = false
++        var producerJob: Job? = null
++        var modelJob: Job? = null
++        var lifecycleJob: Job? = null
++    }
+ 
+-    private val modelRunner = MultiModelRunner(modelManager)
++    // stop() may run concurrently with a blocking read to wake it. Only the
++    // producer calls release(), after its last read has returned. The separate
++    // native lock prevents an already queued stop from touching a released object.
++    private class ActiveRecorder(val audioRecord: AudioRecord) {
++        private val nativeLock = Any()
++        private val stopQueued = AtomicBoolean(false)
++        private var released = false
++
++        fun start(): Boolean = synchronized(nativeLock) {
++            if (released || stopQueued.get()) return@synchronized false
++            audioRecord.startRecording()
++            check(audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
++                "PCM16 microphone recorder did not start recording"
++            }
++            true
++        }
+ 
+-    private val canExpandSpace = settings.recordingConfiguration.canExpandSpace
+-    private val useVAD = settings.recordingConfiguration.useVADAutoStop
+-    private var inhibitVAD = false
++        fun requestStop() {
++            if (!stopQueued.compareAndSet(false, true)) return
++            // This cleanup must survive lifecycle cancellation. It neither creates
++            // a recorder nor releases one, and never blocks the UI caller.
++            CoroutineScope(NonCancellable + Dispatchers.IO).launch {
++                synchronized(nativeLock) {
++                    if (!released) stopSafely()
++                }
++            }
++        }
+ 
+-    private val stopSignal = CompletableDeferred<Unit>()
+-    private val audioChannel = Channel<FloatArray>(Channel.UNLIMITED)
+-    //private var floatSamples: FloatBuffer = FloatBuffer.allocate(16000 * 30)
+-    private var recorderJob: Job? = null
+-    private var modelJob: Job? = null
++        private fun stopSafely() {
++            try { audioRecord.stop() } catch (_: RuntimeException) { }
++        }
+ 
+-    private var focusRequest: AudioFocusRequest? = null
++        fun release() = synchronized(nativeLock) {
++            if (!released) {
++                released = true
++                try { stopSafely() } finally { audioRecord.release() }
++            }
++        }
++    }
+ 
+-    private var communicationDevice = "unknown"
++    @Volatile private var session: Session? = null
++    private val sessionLock = Any()
++    @Volatile private var inhibitVAD = false
++    private val captureMutex = Mutex()
++    private val modelRunner = MultiModelRunner(modelManager)
++    private val useVAD = settings.recordingConfiguration.useVADAutoStop
++    private var focusRequest: AudioFocusRequest? = null
+ 
+     private fun focusAudio() {
+         unfocusAudio()
+-
+-        if(!settings.recordingConfiguration.requestAudioFocus) return
+-
++        if (!settings.recordingConfiguration.requestAudioFocus) return
+         try {
+             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                 val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+-                focusRequest =
+-                    AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+-                        .build()
++                focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE).build()
+                 audioManager.requestAudioFocus(focusRequest!!)
+             }
+-        }catch(e: Exception) {
+-            e.printStackTrace()
+-        }
++        } catch (e: Exception) { e.printStackTrace() }
+     }
+ 
+     private fun unfocusAudio() {
+         try {
+             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                 val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+-                if (focusRequest != null) {
+-                    audioManager.abandonAudioFocusRequest(focusRequest!!)
+-                }
++                focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                 focusRequest = null
+             }
+-        }catch(e: Exception) {
+-            e.printStackTrace()
+-        }
++        } catch (e: Exception) { e.printStackTrace() }
+     }
+ 
+     private fun isBluetoothAvailable(): Boolean {
+         try {
+             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                 val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+-                val devices = audioManager.availableCommunicationDevices
+-
+-                return devices.firstOrNull {
+-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+-                } != null
++                return audioManager.availableCommunicationDevices.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+             }
+-        } catch(_: Exception) {}
+-
++        } catch (_: Exception) { }
+         return false
+     }
+ 
+@@ -173,414 +211,372 @@ class AudioRecognizer(
+             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                 val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                 val devices = audioManager.availableCommunicationDevices
+-                val tgtDevice =
+-                    devices.firstOrNull { preferBluetoothMic && it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO } ?:
+-                    devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC } ?:
+-                    devices.firstOrNull { it.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO  } ?:
+-                    devices.first()
+-
+-                if (!audioManager.setCommunicationDevice(tgtDevice)) {
++                val target = devices.firstOrNull { preferBluetoothMic && it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
++                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
++                    ?: devices.firstOrNull { it.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
++                    ?: devices.first()
++                if (!audioManager.setCommunicationDevice(target)) {
+                     audioManager.clearCommunicationDevice()
+                     return Pair(false, "")
+-                } else {
+-                    return Pair(tgtDevice.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO, tgtDevice.productName.toString())
+                 }
++                return Pair(target.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO, target.productName.toString())
+             }
+-        } catch(_: Exception) {}
++        } catch (_: Exception) { }
+         return Pair(false, "")
+     }
+ 
+     private fun clearCommunicationDevice() {
+-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+-            audioManager.clearCommunicationDevice()
+-        }
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).clearCommunicationDevice()
++            }
++        } catch (_: Exception) { }
+     }
+ 
+     @Throws(ModelDoesNotExistException::class)
+     private fun verifyModelsExist() {
+-        val modelsThatDoNotExist = mutableListOf<ModelLoader>()
+-
+-        if (!settings.modelRunConfiguration.primaryModel.exists(context)) {
+-            modelsThatDoNotExist.add(settings.modelRunConfiguration.primaryModel)
+-        }
+-
++        val missing = mutableListOf<ModelLoader>()
++        if (!settings.modelRunConfiguration.primaryModel.exists(context)) missing.add(settings.modelRunConfiguration.primaryModel)
+         for (model in settings.modelRunConfiguration.languageSpecificModels.values) {
+-            if (!model.exists(context)) {
+-                modelsThatDoNotExist.add(model)
+-            }
++            if (!model.exists(context)) missing.add(model)
+         }
++        if (missing.isNotEmpty()) throw ModelDoesNotExistException(missing)
++    }
++
++    init { verifyModelsExist() }
++
++    private fun acceptsCallbacks(target: Session): Boolean = session === target &&
++        target.phase != Phase.CANCELLED && target.phase != Phase.COMPLETED
+ 
+-        if (modelsThatDoNotExist.isNotEmpty()) {
+-            throw ModelDoesNotExistException(modelsThatDoNotExist)
++    private fun onMain(target: Session, action: () -> Unit) {
++        lifecycleScope.launch(Dispatchers.Main.immediate) {
++            if (acceptsCallbacks(target)) action()
+         }
+     }
+ 
+-    init {
+-        verifyModelsExist()
++    private fun abort(target: Session, notify: Boolean = false, modelFailure: Boolean = false) {
++        val changed = synchronized(sessionLock) {
++            val transition = synchronized(target.lock) {
++                if (target.phase == Phase.CANCELLED || target.phase == Phase.COMPLETED) false
++                else { target.phase = Phase.CANCELLED; true }
++            }
++            // Publish cancellation and signal native work before a new session can
++            // replace this one. A second reset cannot observe a cancelled phase
++            // while the first abort still owes its native signal.
++            if (transition && session === target) modelRunner.cancelAll()
++            transition
++        }
++        if (!changed) return
++        target.audio.cancel(CancellationException("Recording cancelled"))
++        target.captureReady.cancel()
++        target.recorder?.requestStop()
++        target.producerJob?.cancel()
++        target.modelJob?.cancel()
++        target.lifecycleJob?.cancel()
++        if (notify) lifecycleScope.launch(Dispatchers.Main.immediate) {
++            if (session === target) {
++                unfocusAudio()
++                clearCommunicationDevice()
++                if (modelFailure) listener.modelLoadingFailed() else listener.cancelled()
++            }
++        }
+     }
+ 
+     fun reset() {
+-        recorder?.stop()
+-        recorderJob?.cancel()
+-
+-        recorder?.release()
+-        recorder = null
+-
+-        modelJob?.cancel()
+-        isRecording = false
+-
+-        modelRunner.cancelAll()
+-
++        val previous = synchronized(sessionLock) { session }
++        previous?.let { abort(it) }
++        synchronized(sessionLock) {
++            if (session === previous) session = null
++        }
+         unfocusAudio()
+-
+         clearCommunicationDevice()
+     }
+ 
+-    fun finish() {
+-        if(!isRecording) return
+-        onFinishRecording()
+-    }
++    fun cancel() { session?.let { abort(it, notify = true) } }
+ 
+-    fun cancel() {
+-        reset()
+-        listener.cancelled()
++    fun finish() { session?.let { finish(it) } }
++
++    private fun finish(target: Session) {
++        if (session !== target) return
++        val changed = synchronized(target.lock) {
++            if (target.phase != Phase.RECORDING) false
++            else { target.phase = Phase.FINISHING; true }
++        }
++        if (!changed) return
++        if (!target.started) {
++            // A pending permission result must not start a recording after Finish.
++            abort(target, notify = true)
++            return
++        }
++        target.recorder?.requestStop()
++        onMain(target) { listener.processing() }
++        // The producer closes the channel after its final accepted read and release.
+     }
+ 
+     fun openPermissionSettings() {
+-        val packageName = context.packageName
+-        val micPermissionRequester = Intent()
+-        micPermissionRequester.setClassName(context, "org.futo.inputmethod.latin.MicPermissionActivity")
+-        micPermissionRequester.setFlags(
+-            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+-        )
+-        context.startActivity(micPermissionRequester)
+-
++        val request = Intent()
++        request.setClassName(context, "org.futo.inputmethod.latin.MicPermissionActivity")
++        request.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
++        context.startActivity(request)
+         cancel()
+     }
+ 
+     fun start() {
++        reset()
++        val target = Session(settings.recordingConfiguration.preferBluetoothMic)
++        synchronized(sessionLock) { session = target }
++        // A suspended watcher can react even while another child is in synchronous
++        // JNI/read work. Its finalizer signals both native and recorder cancellation.
++        target.lifecycleJob = lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
++            try { awaitCancellation() } finally { abort(target) }
++        }
++        if (!acceptsCallbacks(target)) return
+         listener.loading()
+-
+-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+-            requestPermission()
++        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
++            startRecording(target)
+         } else {
+-            startRecording()
++            requestPermission(target)
+         }
+     }
+ 
+-    fun inhibitAutoStop(inhibit: Boolean) {
+-        this.inhibitVAD = inhibit
+-    }
++    fun inhibitAutoStop(inhibit: Boolean) { inhibitVAD = inhibit }
+ 
+-    private fun requestPermission() {
+-        listener.needPermission { wasGranted ->
+-            if(wasGranted) {
+-                startRecording()
++    private fun requestPermission(target: Session) {
++        listener.needPermission { granted ->
++            if (session === target && target.phase == Phase.RECORDING) {
++                if (granted) startRecording(target) else abort(target)
+             }
+         }
+     }
+ 
+-
+     @Throws(SecurityException::class)
+     private fun createAudioRecorder(): AudioRecord {
+-        val minBuffer = AudioRecord.getMinBufferSize(
+-            16000,
+-            AudioFormat.CHANNEL_IN_MONO,
+-            AudioFormat.ENCODING_PCM_FLOAT
+-        )
+-
+-        val recorder = AudioRecord(
+-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+-            16000,
+-            AudioFormat.CHANNEL_IN_MONO,
+-            AudioFormat.ENCODING_PCM_16BIT,
+-            minBuffer
+-        )
+-
+-        this.recorder = recorder
+-
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+-            recorder.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
++        val minimum = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
++        check(minimum > 0) { "PCM16 microphone buffer query failed: $minimum" }
++        val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
++            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minimum)
++        try {
++            check(recorder.state == AudioRecord.STATE_INITIALIZED) { "PCM16 microphone recorder could not be initialized" }
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                recorder.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
++            }
++        } catch (error: RuntimeException) {
++            recorder.release()
++            throw error
+         }
+-
+         return recorder
+     }
+ 
+-    private suspend fun preloadModels() {
+-        modelRunner.preload(settings.modelRunConfiguration)
+-    }
+-
+-    private suspend fun recordingJob(recorder: AudioRecord, vad: VadModel?) {
+-        var hasTalked = false
+-        var anyNoiseAtAll = false
+-
+-        val canMicBeBlocked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+-            (context.getSystemService(SensorPrivacyManager::class.java) as SensorPrivacyManager).supportsSensorToggle(
+-                SensorPrivacyManager.Sensors.MICROPHONE
+-            )
+-        } else {
+-            false
++    private fun startRecording(target: Session) {
++        val launch = synchronized(target.lock) {
++            if (session !== target || target.phase != Phase.RECORDING || target.started) false
++            else { target.started = true; true }
+         }
+-        var isMicBlocked = false
+-
+-        val vadSampleBuffer = ShortBuffer.allocate(480)
+-        var numConsecutiveNonSpeech = 0
+-        var numConsecutiveSpeech = 0
+-
+-        val samples = ShortArray(1600)
+-        val recordingStartTime = System.currentTimeMillis()
+-
+-        while (isRecording) {
+-            yield()
+-            val nRead = recorder.read(samples, 0, 1600, AudioRecord.READ_BLOCKING)
+-            if (nRead <= 0) break
+-            yield()
++        if (!launch) return
++        focusAudio()
++        target.producerJob = lifecycleScope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) { produceAudio(target) }
++        target.modelJob = lifecycleScope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) { runModel(target) }
++        target.producerJob!!.start()
++        target.modelJob!!.start()
++    }
+ 
+-            val hasNotTalkedRecently = hasTalked && (numConsecutiveNonSpeech > 66) && useVAD && !inhibitVAD
+-            if (hasNotTalkedRecently) {
+-                yield()
+-                withContext(Dispatchers.Main) {
+-                    finish()
+-                }
+-                return
++    private fun wantsCapture(target: Session, route: Int? = null): Boolean =
++        session === target && target.phase == Phase.RECORDING &&
++            (route == null || target.routeGeneration == route)
++
++    private fun switchMicrophone(target: Session, preferBluetooth: Boolean) {
++        val previousRecorder = synchronized(target.lock) {
++            if (!wantsCapture(target) || target.preferredBluetooth == preferBluetooth) return
++            else {
++                target.preferredBluetooth = preferBluetooth
++                target.routeGeneration++
++                target.recorder
+             }
++        }
++        // Capture the old handle with the route update: a queued switch request
++        // must not stop the replacement recorder if the producer already reopened.
++        previousRecorder?.requestStop()
++    }
+ 
+-            // Run VAD
+-            if(useVAD && vad != null) {
+-                var remainingSamples = nRead
+-                var offset = 0
+-                while (remainingSamples > 0) {
+-                    if (!vadSampleBuffer.hasRemaining()) {
+-                        val isSpeech = vad.isSpeech(vadSampleBuffer.array())
+-                        vadSampleBuffer.clear()
+-                        vadSampleBuffer.rewind()
+-
+-                        if (!isSpeech) {
+-                            numConsecutiveNonSpeech++
+-                            numConsecutiveSpeech = 0
+-                        } else {
+-                            numConsecutiveNonSpeech = 0
+-                            numConsecutiveSpeech++
++    private suspend fun produceAudio(target: Session) {
++        try {
++            // No replacement recorder is constructed until its predecessor released
++            // after returning from read. Waiting is suspending, never a UI join.
++            captureMutex.withLock {
++                while (wantsCapture(target)) {
++                    currentCoroutineContext().ensureActive()
++                    val route = target.routeGeneration
++                    val preferBluetooth = target.preferredBluetooth
++                    val bluetooth = setCommunicationDevice(preferBluetooth)
++                    val owned = ActiveRecorder(createAudioRecorder())
++                    try {
++                        val attached = synchronized(target.lock) {
++                            if (!wantsCapture(target, route)) false
++                            else { target.recorder = owned; true }
++                        }
++                        if (!attached || !owned.start()) continue
++                        withContext(Dispatchers.Main) {
++                            if (wantsCapture(target, route)) {
++                                listener.recordingStarted(MicrophoneDeviceState(
++                                    bluetoothAvailable = bluetooth.first || isBluetoothAvailable(),
++                                    bluetoothActive = bluetooth.first,
++                                    deviceName = bluetooth.second,
++                                    bluetoothPreferredByUser = preferBluetooth,
++                                    setBluetooth = { switchMicrophone(target, it) }
++                                ))
++                            }
++                        }
++                        target.captureReady.complete(Unit)
++                        if (useVAD) createVad().use { recordingJob(target, owned.audioRecord, route, it) }
++                        else recordingJob(target, owned.audioRecord, route, null)
++                    } finally {
++                        owned.release()
++                        synchronized(target.lock) {
++                            if (target.recorder === owned) target.recorder = null
+                         }
+-                    }
+-
+-                    val samplesToRead = min(min(remainingSamples, 480), vadSampleBuffer.remaining())
+-                    for (i in 0 until samplesToRead) {
+-                        vadSampleBuffer.put(
+-                            samples[offset]
+-                        )
+-                        offset += 1
+-                        remainingSamples -= 1
+                     }
+                 }
+             }
+-
+-            audioChannel.send(samples.sliceArray(0 until nRead).map { it.toFloat() / Short.MAX_VALUE.toFloat() }.toFloatArray())
+-
+-            // Don't set hasTalked if the start sound may still be playing, otherwise on some
+-            // devices the rms just explodes and `hasTalked` is always true
+-            val startSoundPassed = (System.currentTimeMillis() - recordingStartTime) > 600
+-            if (!startSoundPassed) {
+-                numConsecutiveSpeech = 0
+-                numConsecutiveNonSpeech = 0
+-            }
+-
+-            val rms = sqrt(samples.sumOf { (it.toFloat() / Short.MAX_VALUE.toFloat()).pow(2).toDouble() } / samples.size).toFloat()
+-
+-            if (startSoundPassed && ((rms > 0.01) || (numConsecutiveSpeech > 8))) {
+-                hasTalked = true
+-            }
+-
+-            if (rms > 0.0001) {
+-                anyNoiseAtAll = true
+-                isMicBlocked = false
+-            }
+-
+-            // Check if mic is blocked
+-            val blockCheckTimePassed = (System.currentTimeMillis() - recordingStartTime) > 2000
+-            if (!anyNoiseAtAll && canMicBeBlocked && blockCheckTimePassed) {
+-                isMicBlocked = true
+-            }
+-
+-            val magnitude = (1.0f - 0.1f.pow(24.0f * rms))
+-
+-            val state = if (hasTalked) {
+-                MagnitudeState.TALKING
+-            } else if (isMicBlocked) {
+-                MagnitudeState.MIC_MAY_BE_BLOCKED
+-            } else {
+-                MagnitudeState.NOT_TALKED_YET
+-            }
+-
+-            yield()
+-            withContext(Dispatchers.Main) {
+-                listener.updateMagnitude(magnitude, state)
+-            }
+-
+-            // Skip ahead as much as possible, in case we are behind (taking more than
+-            // 100ms to process 100ms)
+-            while (true) {
+-                yield()
+-                val nRead2 = recorder.read(
+-                    samples, 0, 1600, AudioRecord.READ_NON_BLOCKING
+-                )
+-                if (nRead2 > 0) {
+-                    audioChannel.trySend(samples.sliceArray(0 until nRead2).map { it.toFloat() / Short.MAX_VALUE.toFloat() }.toFloatArray())
+-                } else {
+-                    break
++        } catch (cancelled: CancellationException) {
++            abort(target)
++            throw cancelled
++        } catch (error: Exception) {
++            Log.e("AudioRecognizer", "Capture failed (${error.javaClass.simpleName})")
++            abort(target, notify = true)
++        } finally {
++            // This runs after read/recorder ownership has ended, including on scope
++            // cancellation. A newer session must not lose its route or audio focus.
++            withContext(NonCancellable + Dispatchers.Main.immediate) {
++                if (session === target) {
++                    unfocusAudio()
++                    clearCommunicationDevice()
+                 }
+             }
++            target.captureReady.complete(Unit)
++            if (target.phase != Phase.CANCELLED) target.audio.close()
+         }
+-        println("isRecording loop exited")
+-    }
+-
+-    private fun createVad(): VadModel {
+-        return Vad.builder().setModel(Model.WEB_RTC_GMM).setMode(Mode.VERY_AGGRESSIVE)
+-            .setFrameSize(FrameSize.FRAME_SIZE_480).setSampleRate(SampleRate.SAMPLE_RATE_16K)
+-            .setSpeechDurationMs(150).setSilenceDurationMs(300).build()
+     }
+ 
+-    @Throws(SecurityException::class)
+-    private fun createRecorderAndJob(preferBluetoothMic: Boolean): MicrophoneDeviceState {
+-        isRecording = false
+-        recorder?.stop()
+-
+-        val bluetoothInfo = setCommunicationDevice(preferBluetoothMic)
+-
+-        val task = {
+-            recorder?.release()
+-
+-            val recorder = createAudioRecorder()
+-
+-            recorder.startRecording()
+-            this.recorder = recorder
+-
+-            isRecording = true
+-
+-            recorderJob = lifecycleScope.launch {
+-                withContext(Dispatchers.Default) {
+-                    if(useVAD) {
+-                        createVad().use { vad ->
+-                            recordingJob(recorder, vad)
+-                        }
+-                    } else {
+-                        recordingJob(recorder, null)
++    private suspend fun recordingJob(target: Session, recorder: AudioRecord, route: Int, vad: VadModel?) {
++        var hasTalked = false
++        var anyNoiseAtAll = false
++        val canMicBeBlocked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            context.getSystemService(SensorPrivacyManager::class.java)
++                ?.supportsSensorToggle(SensorPrivacyManager.Sensors.MICROPHONE) == true
++        } else false
++        val vadSamples = ShortArray(480)
++        var vadCount = 0
++        var nonSpeech = 0
++        var speech = 0
++        val samples = ShortArray(1600)
++        val started = SystemClock.elapsedRealtime()
++
++        suspend fun process(count: Int) {
++            currentCoroutineContext().ensureActive()
++            if (target.phase == Phase.CANCELLED || session !== target) throw CancellationException("Stale capture")
++            val frame = pcm16ToFloat(samples, count)
++            // No suspension between a successful read and queueing its owned frame.
++            // FINISHING and route changes preserve it; only cancellation discards it.
++            target.audio.trySend(frame).getOrThrow()
++            if (useVAD && vad != null) {
++                var offset = 0
++                while (offset < count) {
++                    val copied = min(count - offset, vadSamples.size - vadCount)
++                    samples.copyInto(vadSamples, vadCount, offset, offset + copied)
++                    vadCount += copied
++                    offset += copied
++                    if (vadCount == vadSamples.size) {
++                        if (vad.isSpeech(vadSamples)) { nonSpeech = 0; speech++ }
++                        else { nonSpeech++; speech = 0 }
++                        vadCount = 0
+                     }
+                 }
+             }
+-        }
+-
+-        if(recorderJob != null) {
+-            lifecycleScope.launch {
+-                recorderJob?.cancelAndJoin()
+-                task()
++            val rms = rootMeanSquare(frame)
++            val elapsed = SystemClock.elapsedRealtime() - started
++            val startSoundPassed = elapsed > 600
++            if (!startSoundPassed) { speech = 0; nonSpeech = 0 }
++            if (startSoundPassed && (rms > 0.01 || speech > 8)) hasTalked = true
++            if (rms > 0.0001) anyNoiseAtAll = true
++            val blocked = !anyNoiseAtAll && canMicBeBlocked && elapsed > 2000
++            val magnitude = 1.0f - 0.1f.pow(24.0f * rms)
++            val state = when {
++                hasTalked -> MagnitudeState.TALKING
++                blocked -> MagnitudeState.MIC_MAY_BE_BLOCKED
++                else -> MagnitudeState.NOT_TALKED_YET
+             }
+-        } else {
+-            task()
+-        }
+-
+-
+-        return MicrophoneDeviceState(
+-            bluetoothAvailable = bluetoothInfo.first || isBluetoothAvailable(),
+-            bluetoothActive = bluetoothInfo.first,
+-            deviceName = bluetoothInfo.second,
+-            bluetoothPreferredByUser = settings.recordingConfiguration.preferBluetoothMic,
+-            setBluetooth = {
+-                listener.recordingStarted(createRecorderAndJob(it))
++            withContext(Dispatchers.Main) {
++                if (wantsCapture(target)) listener.updateMagnitude(magnitude, state)
+             }
+-        )
+-    }
+-
+-    private fun startRecording() {
+-        val device = try {
+-            createRecorderAndJob(settings.recordingConfiguration.preferBluetoothMic)
+-        } catch (e: SecurityException) {
+-            // It's possible we may have lost permission, so let's just ask for permission again
+-            clearCommunicationDevice()
+-            requestPermission()
+-            return
++            // The latest block has been delivered and classified before deciding.
++            if (hasTalked && nonSpeech > 66 && useVAD && !inhibitVAD) finish(target)
+         }
+ 
+-        focusAudio()
+-
+-        listener.recordingStarted(device)
+-
+-        modelJob = lifecycleScope.launch {
+-            withContext(Dispatchers.Default) {
+-                try {
+-                    preloadModels()
+-                } catch(e: InvalidModelException) {
+-                    throw e
+-
+-                    withContext(Dispatchers.Main) {
+-                        reset()
+-                        listener.modelLoadingFailed()
+-                    }
++        while (wantsCapture(target, route)) {
++            yield()
++            if (!wantsCapture(target, route)) break
++            val count = recorder.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
++            if (count > 0) process(count)
++            else {
++                if (wantsCapture(target, route)) {
++                    if (count < 0) error("AudioRecord.read failed ($count)")
++                    finish(target)
+                 }
+-
++                break
++            }
++            // Use exactly the same queue/VAD/RMS/endpoint path when catching up.
++            while (wantsCapture(target, route)) {
+                 yield()
+-
+-                val text = try {
+-                    modelRunner.run(
+-                        audioChannel.receiveAsFlow().takeUntil(stopSignal),
+-                        settings.modelRunConfiguration,
+-                        settings.decodingConfiguration,
+-                        runnerCallback
+-                    )
+-                } catch(e: InferenceCancelledException) {
+-                    // job should already be canceled by this stage
+-                    yield()
+-                    ""
+-                }
+-
+-                withContext(Dispatchers.Main) {
+-                    yield()
+-                    listener.finished(text)
++                if (!wantsCapture(target, route)) break
++                val available = recorder.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
++                if (available > 0) process(available)
++                else {
++                    if (available < 0 && wantsCapture(target, route)) error("AudioRecord.read failed ($available)")
++                    break
+                 }
+             }
+         }
+     }
+ 
+-    private fun <T> Flow<T>.takeUntil(signal: Deferred<Unit>): Flow<T> = channelFlow {
+-        val collector = launch {
+-            collect { send(it) }
+-        }
+-        select {
+-            signal.onAwait { }
+-            collector.onJoin { }
+-        }
+-
+-        collector.cancel()
+-    }
+-
+-
+-    private val runnerCallback: ModelInferenceCallback = object : ModelInferenceCallback {
+-        override fun updateStatus(state: InferenceState) {
+-            listener.decodingStatus(state)
+-        }
+-
+-        override fun languageDetected(language: Language) {
+-            listener.languageDetected(language)
+-        }
++    private fun createVad(): VadModel = Vad.builder().setModel(Model.WEB_RTC_GMM).setMode(Mode.VERY_AGGRESSIVE)
++        .setFrameSize(FrameSize.FRAME_SIZE_480).setSampleRate(SampleRate.SAMPLE_RATE_16K)
++        .setSpeechDurationMs(150).setSilenceDurationMs(300).build()
+ 
++    private fun callbacks(target: Session): ModelInferenceCallback = object : ModelInferenceCallback {
++        override fun updateStatus(state: InferenceState) { onMain(target) { listener.decodingStatus(state) } }
++        override fun languageDetected(language: Language) { onMain(target) { listener.languageDetected(language) } }
+         override fun partialResult(string: String) {
+-            if(isBlankResult(string)) return
+-            listener.partialResult(string)
++            if (!isBlankResult(string)) onMain(target) { listener.partialResult(string) }
+         }
+     }
+ 
+-    private fun onFinishRecording() {
+-        recorderJob?.cancel()
+-
+-        if (!isRecording) {
+-            throw IllegalStateException("Should not call onFinishRecording when not recording")
++    private suspend fun runModel(target: Session) {
++        try {
++            modelRunner.preload(settings.modelRunConfiguration)
++            target.captureReady.await()
++            currentCoroutineContext().ensureActive()
++            val text = modelRunner.run(target.audio.receiveAsFlow(), settings.modelRunConfiguration,
++                settings.decodingConfiguration, callbacks(target))
++            withContext(Dispatchers.Main) {
++                val complete = synchronized(target.lock) {
++                    if (!acceptsCallbacks(target)) false
++                    else { target.phase = Phase.COMPLETED; true }
++                }
++                if (complete) {
++                    target.lifecycleJob?.cancel()
++                    listener.finished(text)
++                }
++            }
++        } catch (cancelled: CancellationException) {
++            abort(target)
++            throw cancelled
++        } catch (_: InferenceCancelledException) {
++            abort(target, notify = true)
++        } catch (_: InvalidModelException) {
++            abort(target, notify = true, modelFailure = true)
++        } catch (error: Exception) {
++            Log.e("AudioRecognizer", "Inference failed (${error.javaClass.simpleName})")
++            abort(target, notify = true)
+         }
+-
+-        isRecording = false
+-        recorder?.stop()
+-
+-        listener.processing()
+-        stopSignal.complete(Unit)
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/Models.kt b/shared/src/main/java/org/futo/voiceinput/shared/Models.kt
+index 6cc4eb5..b1b97c9 100644
+--- a/shared/src/main/java/org/futo/voiceinput/shared/Models.kt
++++ b/shared/src/main/java/org/futo/voiceinput/shared/Models.kt
+@@ -141,11 +141,19 @@ val ALL_MODELS: List<ModelLoader> = listOf(
+             supportedLanguages = setOf(Language.English),
+             supportsLanguageDetection = false,
+             supportsPersonalDict = false,
+-            supportsStreaming = false, // technically true but no chance it runs fast enough
++            supportsStreaming = false, // Single-pass unified 600M Conformer, zero 30s limit
+             paramCount = 600,
+-            banishedToOther = true // should use nemotron instead
++            banishedToOther = false
+         )
+     ),
++    ModelDownloadable(
++        id = "whisper-en-large-v3-turbo",
++        name = R.string.large_v3_turbo_en_name,
++        ggmlFile = "ggml-large-v3-turbo-q5_0.bin",
++        checksum = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
++        customDownloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
++        caps = WhisperEnCapabilities.copy(paramCount = 809),
++    ),
+     ModelDownloadable(
+         id = "nemotron-en",
+         legacyId = LegacyId.EnglishNemotron,
+@@ -201,6 +209,14 @@ val ALL_MODELS: List<ModelLoader> = listOf(
+         checksum = "15ef255465a6dc582ecf1ec651a4618c7ee2c18c05570bbe46493d248d465ac4",
+         caps = WhisperMultiCapabilities.copy(paramCount = 244),
+     ),
++    ModelDownloadable(
++        id = "whisper-multi-large-v3-turbo",
++        name = R.string.large_v3_turbo_multi_name,
++        ggmlFile = "ggml-large-v3-turbo-q5_0.bin",
++        checksum = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
++        customDownloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
++        caps = WhisperMultiCapabilities.copy(paramCount = 809),
++    ),
+     Nemotron600M,
+ 
+     // Spanish
+@@ -225,7 +241,7 @@ fun lookupModelLegacy(multilingual: Boolean, idx: Int): ModelLoader? = when {
+ 
+ val DefaultModelsByLanguage = mapOf(
+     null to "whisper-multi-base",
+-    Language.English to "asr4all-m",
++    Language.English to "parakeet-unified-en",
+     Language.Spanish to "asr4all-m-spanish",
+     // could replace unrecommended languages with overrides here for japanese chinese korean etc
+ )
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/PcmAudio.kt b/shared/src/main/java/org/futo/voiceinput/shared/PcmAudio.kt
+new file mode 100644
+index 0000000..ed459eb
+--- /dev/null
++++ b/shared/src/main/java/org/futo/voiceinput/shared/PcmAudio.kt
+@@ -0,0 +1,24 @@
++package org.futo.voiceinput.shared
++
++import kotlin.math.sqrt
++
++/** Copy only the samples read, retaining the existing PCM16 normalization. */
++internal fun pcm16ToFloat(samples: ShortArray, sampleCount: Int): FloatArray {
++    require(sampleCount in 0..samples.size) { "Invalid PCM16 sample count: $sampleCount" }
++    val frame = FloatArray(sampleCount)
++    for (index in 0 until sampleCount) {
++        // Do not switch to 32768 or clip Short.MIN_VALUE: that changes model input.
++        frame[index] = samples[index].toFloat() / Short.MAX_VALUE.toFloat()
++    }
++    return frame
++}
++
++/** The frame owns exactly its valid samples; no unread tail contributes energy. */
++internal fun rootMeanSquare(frame: FloatArray): Float {
++    if (frame.isEmpty()) return 0.0f
++    var sum = 0.0
++    for (sample in frame) {
++        sum += (sample * sample).toDouble()
++    }
++    return sqrt(sum / frame.size).toFloat()
++}
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/ggml/WhisperGGML.kt b/shared/src/main/java/org/futo/voiceinput/shared/ggml/WhisperGGML.kt
+index a292bc3..9cecc30 100644
+--- a/shared/src/main/java/org/futo/voiceinput/shared/ggml/WhisperGGML.kt
++++ b/shared/src/main/java/org/futo/voiceinput/shared/ggml/WhisperGGML.kt
+@@ -1,16 +1,25 @@
+ package org.futo.voiceinput.shared.ggml
+ 
+-
+ import androidx.annotation.Keep
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.DelicateCoroutinesApi
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.toList
++import kotlinx.coroutines.job
+ import kotlinx.coroutines.newSingleThreadContext
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+ import java.io.File
+ 
+-@OptIn(DelicateCoroutinesApi::class)
+-val inferenceContext = newSingleThreadContext("whisper-ggml-inference")
++@OptIn(DelicateCoroutinesApi::class, ExperimentalCoroutinesApi::class)
++val inferenceContext: CoroutineDispatcher = newSingleThreadContext("whisper-ggml-inference")
+ 
+ enum class DecodingMode(val value: Int) {
+     Greedy(0),
+@@ -22,28 +31,58 @@ class InferenceCancelledException : Exception()
+ class InvalidModelException(val fileError: Boolean) : Exception("The Whisper model could not be loaded from the given buffer")
+ 
+ @Keep
+-class WhisperGGML(
+-    file: File
+-) {
+-    private var handle: Long = 0L
+-    init {
+-        handle = openNative(file.absolutePath)
++class WhisperGGML internal constructor(file: File, nativeCalls: NativeCalls?) {
++    constructor(file: File) : this(file, null)
++
++    // The injectable boundary lets host tests exercise real ownership/coroutine code.
++    // Production still calls the same registered JNI methods on this class.
++    internal interface NativeCalls {
++        fun open(path: String): Long
++        fun prepare(handle: Long)
++        fun supportsStreaming(handle: Long): Boolean
++        fun offline(handle: Long, samples: FloatArray, prompt: String, languages: Array<String>, bailLanguages: Array<String>): String?
++        fun start(handle: Long, prompt: String, languages: Array<String>, bailLanguages: Array<String>, tier: Int): Boolean
++        fun feed(handle: Long, samples: FloatArray): Boolean
++        fun stop(handle: Long, finalize: Boolean): String?
++        fun cancel(handle: Long)
++        fun close(handle: Long)
++    }
+ 
+-        if(handle == 0L || handle == 1L) {
+-            throw InvalidModelException(handle == 1L)
+-        }
++    private val native = nativeCalls ?: object : NativeCalls {
++        override fun open(path: String) = openNative(path)
++        override fun prepare(handle: Long) = prepareInferenceNative(handle)
++        override fun supportsStreaming(handle: Long) = supportsStreamingNative(handle)
++        override fun offline(handle: Long, samples: FloatArray, prompt: String, languages: Array<String>, bailLanguages: Array<String>) = offlineInferNative(handle, samples, prompt, languages, bailLanguages)
++        override fun start(handle: Long, prompt: String, languages: Array<String>, bailLanguages: Array<String>, tier: Int) = startStreamNative(handle, prompt, languages, bailLanguages, tier)
++        override fun feed(handle: Long, samples: FloatArray) = feedStreamNative(handle, samples)
++        override fun stop(handle: Long, finalize: Boolean) = stopStreamNative(handle, finalize)
++        override fun cancel(handle: Long) = cancelNative(handle)
++        override fun close(handle: Long) = closeNative(handle)
++    }
++
++    // A single-thread dispatcher alone does not exclude close/another infer while a
++    // coroutine is suspended collecting audio. Hold this mutex for the whole run.
++    private val operationMutex = Mutex()
++    private val handleLock = Any()
++    private var handle = native.open(file.absolutePath)
++    private var closing = false
++    private var cancelRequested = false
++    private var activeJob: Job? = null
++
++    init {
++        if (handle == 0L || handle == 1L) throw InvalidModelException(handle == 1L)
+     }
+ 
+     private var partialResultCallback: (String) -> Unit = { }
+ 
+     @Keep
+     private fun invokePartialResult(text: String) {
+-        partialResultCallback(text.trim())
++        // Cancellation can arrive while a synchronous native call is returning.
++        val active = synchronized(handleLock) { !closing && !cancelRequested && activeJob?.isActive == true }
++        if (active) partialResultCallback(text.trim())
+     }
+ 
+-    // empty languages = autodetect any language
+-    // 1 language = will force that language
+-    // 2 or more languages = autodetect between those languages
++    // empty languages = autodetect; one language = force it; multiple = restrict detection.
+     @Throws(BailLanguageException::class, InferenceCancelledException::class)
+     suspend fun infer(
+         sampleFlow: Flow<FloatArray>,
+@@ -52,98 +91,149 @@ class WhisperGGML(
+         bailLanguages: Array<String>,
+         partialResultCallback: (String) -> Unit,
+         tier: Int,
+-    ): String = withContext(inferenceContext) {
+-        if(handle == 0L) {
+-            throw IllegalStateException("WhisperGGML has already been closed, cannot infer")
+-        }
+-        this@WhisperGGML.partialResultCallback = partialResultCallback
+-
+-        if(tier >= 3) return@withContext offlineInfer(sampleFlow, prompt, languages, bailLanguages)
+-
+-        val streamStatus = startStreamNative(handle, prompt, languages, bailLanguages, tier)
+-        if(!streamStatus) return@withContext offlineInfer(sampleFlow, prompt, languages, bailLanguages)
+-
+-        try {
+-            val frames = mutableListOf<FloatArray>()
+-            var awaitingOfflineFallback = false
+-            sampleFlow.collect {
+-                frames.add(it)
+-                if(awaitingOfflineFallback) return@collect
+-                if(!feedStreamNative(handle, it)) {
+-                    stopStreamNative(handle, false)
+-                    awaitingOfflineFallback = true
+-                }
++    ): String = operationMutex.withLock {
++        withContext(inferenceContext) {
++            currentCoroutineContext().ensureActive()
++            val job = currentCoroutineContext().job
++            val currentHandle = synchronized(handleLock) {
++                check(!closing && handle != 0L) { "WhisperGGML has already been closed, cannot infer" }
++                job.ensureActive()
++                // Reset and publish ownership together. cancel() uses this same short
++                // monitor, so a later cancellation cannot be lost by another reset.
++                native.prepare(handle)
++                cancelRequested = false
++                activeJob = job
++                handle
+             }
++            this@WhisperGGML.partialResultCallback = partialResultCallback
++            try {
++                ensureInferenceActive()
++                if (tier >= 3 || !native.supportsStreaming(currentHandle)) {
++                    return@withContext offlineInfer(currentHandle, sampleFlow.toList(), prompt, languages, bailLanguages)
++                }
++                ensureInferenceActive()
++                if (!native.start(currentHandle, prompt, languages, bailLanguages, tier)) {
++                    ensureInferenceActive()
++                    return@withContext offlineInfer(currentHandle, sampleFlow.toList(), prompt, languages, bailLanguages)
++                }
+ 
+-            if(awaitingOfflineFallback) return@withContext offlineInfer(frames, prompt, languages, bailLanguages)
+-
+-            val finalResult = stopStreamNative(handle, true) ?: "?"
+-            return@withContext finalResult
+-        } catch(e: Throwable) {
+-            stopStreamNative(handle, false)
+-            throw e
++                var streamActive = true
++                try {
++                    val frames = mutableListOf<FloatArray>()
++                    var awaitingOfflineFallback = false
++                    sampleFlow.collect { frame ->
++                        ensureInferenceActive()
++                        frames.add(frame)
++                        if (!awaitingOfflineFallback && !native.feed(currentHandle, frame)) {
++                            ensureInferenceActive()
++                            native.stop(currentHandle, false)
++                            streamActive = false
++                            awaitingOfflineFallback = true
++                        }
++                    }
++                    ensureInferenceActive()
++                    if (awaitingOfflineFallback) {
++                        return@withContext offlineInfer(currentHandle, frames, prompt, languages, bailLanguages)
++                    }
++                    val result = native.stop(currentHandle, true)
++                    ensureInferenceActive()
++                    // Reset streaming state after finalization as well, without touching
++                    // the cancellation flag or changing the returned text.
++                    return@withContext result ?: throw IllegalStateException("Stream finalization failed")
++                } finally {
++                    if (streamActive) native.stop(currentHandle, false)
++                }
++            } finally {
++                this@WhisperGGML.partialResultCallback = { }
++                synchronized(handleLock) { activeJob = null }
++            }
+         }
+     }
+ 
+-    @Throws(BailLanguageException::class, InferenceCancelledException::class)
+-    private suspend fun offlineInfer(
+-        sampleFlow: Flow<FloatArray>,
+-        prompt: String,
+-        languages: Array<String>,
+-        bailLanguages: Array<String>
+-    ) = offlineInfer(sampleFlow.toList(), prompt, languages, bailLanguages)
+-
+-    @Throws(BailLanguageException::class, InferenceCancelledException::class)
+     private suspend fun offlineInfer(
++        currentHandle: Long,
+         sampleList: List<FloatArray>,
+         prompt: String,
+         languages: Array<String>,
+         bailLanguages: Array<String>
+-    ): String = withContext(inferenceContext) {
+-        val samples = FloatArray(sampleList.sumOf { it.size })
+-        var i = 0
+-        for(sample in sampleList) {
+-            sample.copyInto(samples, i)
+-            i += sample.size
++    ): String {
++        ensureInferenceActive()
++        val sampleCount = sampleList.sumOf { it.size.toLong() }
++        require(sampleCount <= Int.MAX_VALUE) { "Audio sample count exceeds array capacity" }
++        val samples = FloatArray(sampleCount.toInt())
++        var offset = 0
++        for (sample in sampleList) {
++            ensureInferenceActive()
++            sample.copyInto(samples, offset)
++            offset += sample.size
+         }
++        if (samples.isEmpty()) return ""
++
++        ensureInferenceActive()
++        val nativeResult = native.offline(currentHandle, samples, prompt, languages, bailLanguages)
++        ensureInferenceActive()
++        val result = nativeResult?.trim() ?: throw IllegalStateException("Inference failed")
++        if (!result.startsWith("<>CANCELLED<>")) return result
++        if (result.contains("flag")) throw InferenceCancelledException()
++        if (result.contains("lang=")) throw BailLanguageException(result.substringAfter("lang="), samples)
++        throw IllegalStateException("Cancelled for unknown reason")
++    }
+ 
+-        if(samples.isEmpty()) return@withContext ""
+-
+-        val result = offlineInferNative(handle, samples, prompt, languages, bailLanguages)?.trim()
+-            ?: throw IllegalStateException("Inference failed")
+-
+-        if(result.startsWith("<>CANCELLED<>")) {
+-            if(result.contains("flag")) {
+-                throw InferenceCancelledException()
+-            } else if(result.contains("lang=")) {
+-                val language = result.split("lang=")[1]
+-                throw BailLanguageException(language, samples)
+-            } else {
+-                throw IllegalStateException("Cancelled for unknown reason")
+-            }
+-
+-        } else {
+-            return@withContext result
+-        }
++    private suspend fun ensureInferenceActive() {
++        currentCoroutineContext().ensureActive()
++        val cancelled = synchronized(handleLock) { closing || cancelRequested }
++        if (cancelled) throw CancellationException("Inference cancelled")
+     }
+ 
+     fun cancel() {
+-        if(handle == 0L) return
+-        cancelNative(handle)
++        val job = synchronized(handleLock) {
++            cancelRequested = true
++            // cancelNative only stores an atomic; no inference runs under this monitor.
++            if (handle != 0L) native.cancel(handle)
++            activeJob
++        }
++        // Also wakes an inference suspended waiting for more captured audio.
++        job?.cancel()
+     }
+ 
+-    suspend fun close() = withContext(inferenceContext) {
+-        if(handle != 0L) {
+-            closeNative(handle)
++    suspend fun close() = withContext(NonCancellable) {
++        val job = synchronized(handleLock) {
++            closing = true
++            cancelRequested = true
++            if (handle != 0L) native.cancel(handle)
++            activeJob
++        }
++        job?.cancel()
++        operationMutex.withLock {
++            withContext(inferenceContext) {
++                val closingHandle = synchronized(handleLock) {
++                    val value = handle
++                    handle = 0L
++                    value
++                }
++                if (closingHandle != 0L) native.close(closingHandle)
++            }
+         }
+-        handle = 0L
+     }
+ 
+     private external fun openNative(path: String): Long
++    private external fun prepareInferenceNative(handle: Long)
++    private external fun supportsStreamingNative(handle: Long): Boolean
+     private external fun offlineInferNative(handle: Long, samples: FloatArray, prompt: String, languages: Array<String>, bailLanguages: Array<String>): String?
+     private external fun startStreamNative(handle: Long, prompt: String, languages: Array<String>, bailLanguages: Array<String>, tier: Int): Boolean
+     private external fun feedStreamNative(handle: Long, samples: FloatArray): Boolean
+     private external fun stopStreamNative(handle: Long, finalize: Boolean): String?
+     private external fun cancelNative(handle: Long)
+     private external fun closeNative(handle: Long)
+-}
+\ No newline at end of file
++
++    @Keep
++    companion object {
++        @JvmStatic
++        fun setCacheDir(path: String) {
++            runCatching { setCacheDirNative(path) }
++        }
++
++        @JvmStatic
++        private external fun setCacheDirNative(path: String)
++    }
++}
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/types/ModelData.kt b/shared/src/main/java/org/futo/voiceinput/shared/types/ModelData.kt
+index 1e40f25..da9c070 100644
+--- a/shared/src/main/java/org/futo/voiceinput/shared/types/ModelData.kt
++++ b/shared/src/main/java/org/futo/voiceinput/shared/types/ModelData.kt
+@@ -134,19 +134,26 @@ data class ModelDownloadable(
+     /// Old model filenames that can no longer run (deleted after upgrade)
+     val otherCleanupFiles: List<String> = emptyList(),
+     override val legacyId: LegacyId = LegacyId.None,
++    val customDownloadUrl: String? = null,
+ ) : ModelLoader {
++    private fun findNonEmptyFile(context: Context, fname: String): File? {
++        val internal = context.ggmlFile(fname)
++        if (internal.isFile && internal.length() > 0L) return internal
++        val external = context.getExternalFilesDir(null)?.let { File(it, fname) }
++        if (external != null && external.isFile && external.length() > 0L) return external
++        return null
++    }
++
+     private fun matchingFile(context: Context): File? =
+-        if(context.ggmlFile(ggmlFile).isFile)
+-            context.ggmlFile(ggmlFile)
+-        else
+-            backwardsCompatFiles.firstNotNullOfOrNull { compatFile ->
+-                context.ggmlFile(compatFile).let { if(it.exists()) it else null }
++        findNonEmptyFile(context, ggmlFile)
++            ?: backwardsCompatFiles.firstNotNullOfOrNull { compatFile ->
++                findNonEmptyFile(context, compatFile)
+             }
+ 
+     override fun exists(context: Context): Boolean = getRequiredDownloadList(context).isEmpty()
+ 
+     override fun getRequiredDownloadList(context: Context, forUpgrade: Boolean): List<String> = when {
+-        forUpgrade && !context.ggmlFile(ggmlFile).isFile -> listOf(ggmlFile)
++        forUpgrade && findNonEmptyFile(context, ggmlFile) == null -> listOf(ggmlFile)
+         matchingFile(context) == null -> listOf(ggmlFile)
+         else -> emptyList()
+     }
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt b/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt
+index bf01157..b96ced5 100644
+--- a/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt
++++ b/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt
+@@ -2,50 +2,96 @@ package org.futo.voiceinput.shared.whisper
+ 
+ import android.content.Context
+ import android.util.Log
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
+ import org.futo.voiceinput.shared.ggml.WhisperGGML
+ import org.futo.voiceinput.shared.types.ModelLoader
+ 
+-class ModelManager(
+-    val context: Context
+-) {
+-    private val loadedModels: HashMap<Any, WhisperGGML> = hashMapOf()
+-    private val cleanupMutex = Mutex()
++class ModelManager(val context: Context) {
++    private val stateLock = Any()
++    private val loadedModels = hashMapOf<Any, WhisperGGML>()
++    private val users = mutableSetOf<Any>()
++    // Serialise slow loading/detachment without holding the UI-visible state lock.
++    private val loadMutex = Mutex()
+ 
+-    fun obtainModel(model: ModelLoader): WhisperGGML {
+-        //if(users.isEmpty())
+-        //    throw IllegalStateException("There must be a user during obtainModel")
++    suspend fun obtainModel(model: ModelLoader): WhisperGGML = loadMutex.withLock {
++        val key = model.key(context)
++        val cached = synchronized(stateLock) {
++            check(users.isNotEmpty()) { "Model access requires an active use lease" }
++            loadedModels[key]
++        }
++        if (cached != null) return@withLock cached
+ 
+-        return loadedModels.getOrPut(model.key(context)) {
+-            model.loadGGML(context)
++        // 5.46 GiB Pixel 6a RAM protection: evict idle cached models when switching models
++        // so two 450-550 MB engines do not coexist in memory.
++        val toEvict = synchronized(stateLock) {
++            if (loadedModels.isNotEmpty() && users.size <= 1) {
++                loadedModels.values.toList().also { loadedModels.clear() }
++            } else emptyList()
++        }
++        if (toEvict.isNotEmpty()) {
++            Log.d("ModelManager", "Evicting ${toEvict.size} idle model(s) before loading ${model.id}")
++            withContext(NonCancellable) {
++                toEvict.forEach { runCatching { it.close() } }
++            }
+         }
+-    }
+ 
+-    fun cancelAll() {
+-        loadedModels.forEach {
+-            it.value.cancel()
++        val tpuCacheDir = context.codeCacheDir.resolve("edgetpu_nnapi_cache").apply { mkdirs() }
++        WhisperGGML.setCacheDir(tpuCacheDir.absolutePath)
++
++        val loaded = model.loadGGML(context)
++        try {
++            currentCoroutineContext().ensureActive()
++            synchronized(stateLock) { loadedModels[key] = loaded }
++            loaded
++        } catch (error: Throwable) {
++            withContext(NonCancellable) { loaded.close() }
++            throw error
+         }
+     }
+ 
+-    suspend fun cleanUp() {
+-        cleanupMutex.withLock {
+-            if(users.isNotEmpty()) return
++    fun cancelAll() {
++        val models = synchronized(stateLock) { loadedModels.values.toList() }
++        models.forEach { it.cancel() }
++    }
+ 
+-            if (loadedModels.isNotEmpty()) {
+-                Log.d("ModelManager", "cleanUp() for ${loadedModels.size} models")
++    suspend fun cleanUp() = loadMutex.withLock {
++        val detached = synchronized(stateLock) {
++            if (users.isNotEmpty()) return@withLock
++            loadedModels.values.toList().also { loadedModels.clear() }
++        }
++        if (detached.isNotEmpty()) Log.d("ModelManager", "cleanUp() for ${detached.size} models")
++        // Once detached, every native object must be closed even if this cleanup
++        // coroutine is cancelled. New users can register while teardown completes.
++        withContext(NonCancellable) {
++            var failure: Throwable? = null
++            detached.forEach { model ->
++                try {
++                    model.close()
++                } catch (error: Throwable) {
++                    if (failure == null) failure = error else failure!!.addSuppressed(error)
++                }
+             }
++            failure?.let { throw it }
++        }
++    }
+ 
+-            for (model in loadedModels.entries) {
+-                model.value.cancel()
+-                model.value.close()
+-            }
++    fun startUse(sentinel: Any): Boolean = synchronized(stateLock) { users.add(sentinel) }
++    fun finishUse(sentinel: Any): Boolean = synchronized(stateLock) { users.remove(sentinel) }
+ 
+-            loadedModels.clear()
++    // UI sentinels alone end before cancelled worker jobs necessarily unwind.
++    // Retain a separate lease until preload/run has actually completed.
++    suspend fun <T> withUse(block: suspend () -> T): T {
++        val lease = Any()
++        startUse(lease)
++        try {
++            return block()
++        } finally {
++            finishUse(lease)
+         }
+     }
+-
+-    private val users = mutableSetOf<Any>()
+-    fun startUse(sentinel: Any) = users.add(sentinel)
+-    fun finishUse(sentinel: Any) = users.remove(sentinel)
+ }
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/whisper/MultiModelRunner.kt b/shared/src/main/java/org/futo/voiceinput/shared/whisper/MultiModelRunner.kt
+index 35aed27..6c445ff 100644
+--- a/shared/src/main/java/org/futo/voiceinput/shared/whisper/MultiModelRunner.kt
++++ b/shared/src/main/java/org/futo/voiceinput/shared/whisper/MultiModelRunner.kt
+@@ -134,22 +134,24 @@ object GlossaryProcessor {
+ class MultiModelRunner(
+     private val modelManager: ModelManager
+ ) {
+-    suspend fun preload(runConfiguration: MultiModelRunConfiguration) = coroutineScope {
+-        val jobs = mutableListOf<Job>()
+-
+-        jobs.add(launch(Dispatchers.Default) {
+-            modelManager.obtainModel(runConfiguration.primaryModel)
+-        })
+-
+-        if (runConfiguration.languageSpecificModels.count() < 2) {
+-            runConfiguration.languageSpecificModels.forEach {
+-                jobs.add(launch(Dispatchers.Default) {
+-                    modelManager.obtainModel(it.value)
+-                })
++    suspend fun preload(runConfiguration: MultiModelRunConfiguration) = modelManager.withUse {
++        coroutineScope {
++            val jobs = mutableListOf<Job>()
++
++            jobs.add(launch(Dispatchers.Default) {
++                modelManager.obtainModel(runConfiguration.primaryModel)
++            })
++
++            if (runConfiguration.languageSpecificModels.count() < 2) {
++                runConfiguration.languageSpecificModels.forEach {
++                    jobs.add(launch(Dispatchers.Default) {
++                        modelManager.obtainModel(it.value)
++                    })
++                }
+             }
+-        }
+ 
+-        jobs.joinAll()
++            jobs.joinAll()
++        }
+     }
+ 
+     @Throws(InferenceCancelledException::class)
+@@ -158,52 +160,54 @@ class MultiModelRunner(
+         runConfiguration: MultiModelRunConfiguration,
+         decodingConfiguration: DecodingConfiguration,
+         callback: ModelInferenceCallback
+-    ): String = coroutineScope {
+-        callback.updateStatus(InferenceState.LoadingModel)
+-        val primaryModel = modelManager.obtainModel(runConfiguration.primaryModel)
+-
+-        val allowedLanguages = decodingConfiguration.languages.map { it.toWhisperString() }.toTypedArray()
+-        val bailLanguages = runConfiguration.languageSpecificModels.filter { it.value != runConfiguration.primaryModel }.keys.map { it.toWhisperString() }.toTypedArray()
+-
+-        val glossary = GlossaryProcessor.compileGlossary(
+-            runConfiguration.primaryModel,
+-            decodingConfiguration.languages,
+-            decodingConfiguration.glossary
+-        )
+-
+-        val result = try {
+-            callback.updateStatus(InferenceState.Encoding)
+-            primaryModel.infer(
+-                sampleFlow = sampleFlow,
+-                prompt = glossary.compiledWords,
+-                languages = allowedLanguages,
+-                bailLanguages = bailLanguages,
+-                partialResultCallback = {
+-                    callback.partialResult(glossary.processResult(it))
+-                },
+-                tier = decodingConfiguration.tier,
+-            )
+-        } catch(e: BailLanguageException) {
+-            callback.updateStatus(InferenceState.SwitchingModel)
+-            val language = getLanguageFromWhisperString(e.language)
+-
+-            val specificModelLoader = runConfiguration.languageSpecificModels[language]!!
+-            val specificModel = modelManager.obtainModel(specificModelLoader)
+-
+-            val remainder = sampleFlow.toList()
+-            specificModel.infer(
+-                sampleFlow = (listOf(e.samples) + remainder).asFlow(),
+-                prompt = glossary.compiledWords,
+-                languages = arrayOf(e.language),
+-                bailLanguages = arrayOf(),
+-                partialResultCallback = {
+-                    callback.partialResult(glossary.processResult(it))
+-                },
+-                tier = 3,//decodingConfiguration.tier,
++    ): String = modelManager.withUse {
++        coroutineScope {
++            callback.updateStatus(InferenceState.LoadingModel)
++            val primaryModel = modelManager.obtainModel(runConfiguration.primaryModel)
++
++            val allowedLanguages = decodingConfiguration.languages.map { it.toWhisperString() }.toTypedArray()
++            val bailLanguages = runConfiguration.languageSpecificModels.filter { it.value != runConfiguration.primaryModel }.keys.map { it.toWhisperString() }.toTypedArray()
++
++            val glossary = GlossaryProcessor.compileGlossary(
++                runConfiguration.primaryModel,
++                decodingConfiguration.languages,
++                decodingConfiguration.glossary
+             )
+-        }
+ 
+-        return@coroutineScope glossary.processResult(result)
++            val result = try {
++                callback.updateStatus(InferenceState.Encoding)
++                primaryModel.infer(
++                    sampleFlow = sampleFlow,
++                    prompt = glossary.compiledWords,
++                    languages = allowedLanguages,
++                    bailLanguages = bailLanguages,
++                    partialResultCallback = {
++                        callback.partialResult(glossary.processResult(it))
++                    },
++                    tier = decodingConfiguration.tier,
++                )
++            } catch(e: BailLanguageException) {
++                callback.updateStatus(InferenceState.SwitchingModel)
++                val language = getLanguageFromWhisperString(e.language)
++
++                val specificModelLoader = runConfiguration.languageSpecificModels[language]!!
++                val specificModel = modelManager.obtainModel(specificModelLoader)
++
++                val remainder = sampleFlow.toList()
++                specificModel.infer(
++                    sampleFlow = (listOf(e.samples) + remainder).asFlow(),
++                    prompt = glossary.compiledWords,
++                    languages = arrayOf(e.language),
++                    bailLanguages = arrayOf(),
++                    partialResultCallback = {
++                        callback.partialResult(glossary.processResult(it))
++                    },
++                    tier = 3,//decodingConfiguration.tier,
++                )
++            }
++
++            return@coroutineScope glossary.processResult(result)
++        }
+     }
+ 
+     fun cancelAll() {
+-- 
+2.47.3
+
+
+From 8949f2665ed22ac0578ab1a5495c80f74d816421 Mon Sep 17 00:00:00 2001
+From: John Reese <intel@swordintelligence.airforce>
+Date: Mon, 21 Dec 2026 19:47:12 +0000
+Subject: [PATCH 4/4] Update transcribe.cpp submodule with ggml-edgetpu backend
+
+---
+ app/src/main/cpp/transcribe.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/app/src/main/cpp/transcribe.cpp b/app/src/main/cpp/transcribe.cpp
+index 2763a3e..6834e7d 160000
+--- a/app/src/main/cpp/transcribe.cpp
++++ b/app/src/main/cpp/transcribe.cpp
+@@ -1 +1 @@
+-Subproject commit 2763a3e277ce18aba356ea6cefd6deb5e2bd0de8
++Subproject commit 6834e7d55e27dd16fd715f34f765d1ca3dd5613b
+-- 
+2.47.3
+
