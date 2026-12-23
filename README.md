@@ -2,11 +2,19 @@
 
 Project objective: an offline speech-to-text (STT) application for the Google Pixel 6a (GS101 "bluejay" running GrapheneOS), delivering high-accuracy offline voice input with Arm64 NEON CPU as the dependable baseline, and exploring Tensor EdgeTPU hardware acceleration if demonstrably supported on-device.
 
-> **Current Repository Status:** This codebase currently implements an offline NNAPI and Vulkan capability probe (`native/probe.c`, `app/src/main/java/org/swordintel/pixelprobe/MainActivity.java`), Android build configuration (`scripts/build-android.sh`, `app/build.gradle`), hardware inventory scripts (`scripts/inventory.sh`, `scripts/tpu-shell.sh`), and an offline ASR scoring tool (`scripts/score_asr.py`). It **does not yet include** audio capture (`AudioRecord`), a microphone pipeline, or a speech recognition engine.
+> **Deployed voice app:** Signed production **v112** (`2.1-pixel6a-tpu-max-r12-routing160`) is installed on the Pixel 6a. See the [deployment record and measured limits](docs/V112_DEPLOYMENT.md). Parakeet's 15% target and physical microphone-to-editor acceptance remain open.
+>
+> **Repository layout:** The production FUTO fork is maintained in ignored local checkouts under `futo-voice-input/`. This tracked repository contains the standalone probe, documentation and historical patch archives; those archives alone do **not** reconstruct v112.
+>
+> **Tracked probe scope:** This codebase currently implements an offline NNAPI and Vulkan capability probe (`native/probe.c`, `app/src/main/java/org/swordintel/pixelprobe/MainActivity.java`), Android build configuration (`scripts/build-android.sh`, `app/build.gradle`), hardware inventory scripts (`scripts/inventory.sh`, `scripts/tpu-shell.sh`), and an offline ASR scoring tool (`scripts/score_asr.py`). That standalone probe **does not include** audio capture (`AudioRecord`), a microphone pipeline, or a speech recognition engine.
 
 - [Pixel 6a hardware and backend guide](docs/PIXEL_6A.md)
 - [Voice model matrix: EN244, medium.en, turbo and alternatives](docs/MODELS.md)
 - [GrapheneOS TPU discovery and evidence ladder](docs/GRAPHENEOS_TPU.md)
+- [v112 production deployment and validation scope](docs/V112_DEPLOYMENT.md)
+- [Voice Input 6a Max operator manual](docs/VOICE_INPUT_6A_MAX.md)
+- [App replay diagnostic, not physical keyboard acceptance](docs/APP_REPLAY_HARNESS.md)
+- [Current roadmap](ROADMAP.md) and [repository license](LICENSE)
 
 ## Handset Deployment & Hardware Report
 
@@ -59,7 +67,7 @@ adb shell sh < scripts/tpu-shell.sh
 
 ## Implementation Roadmap
 
-Development is structured into four bounded milestones, establishing a dependable CPU baseline before gating any TPU acceleration work:
+The four milestones below describe the standalone probe workstream. Current FUTO fork progress and remaining acceptance gates are tracked in [ROADMAP.md](ROADMAP.md); do not interpret the probe's scope as the deployed voice app's feature set.
 
 1. **Milestone 1: Measured Handset Hardware Gate** (`native/probe.c`, candidate gate; validated by `tests/host-smoke.sh` and on-device execution).
    - Implement an exclusive-device microbenchmark in `native/probe.c` running a Whisper-sized quantized operation (e.g., `FULLY_CONNECTED` with 300 frames flattened to input `[300, 768]` and weights `[3072, 768]`) compiled exclusively for the accelerator via `Compilation_createForDevices`.
