@@ -62,6 +62,14 @@ Note: for the packaged app, set env via `adb shell` into the app process or wrap
 [edgetpu:stream] ... same fields
 ```
 
+The standalone `transcribe-cli` bench binary only prints its `[edgetpu]` summary when
+`TRANSCRIBE_EDGETPU_PRINT_STATS=1` is set; the app's `voiceinput.cpp` telemetry is always on.
+CLI caveat: `transcribe-cli` does not wire ADPF (`APerformanceHintManager`), so CLI encode
+totals can read at parity with strict CPU where the in-app path (with ADPF boost on
+`cpu4..7`) was measurably faster on the same model — re-baseline with an ADPF-aware bench
+before quoting CLI numbers (2026-12-23: 33 s LibriSpeech, TPU `exec=516 ms` across 291
+tiles, `cache_hits=96/97`, encode 7318 ms ≈ CPU 7240 ms).
+
 - `hits`/`ops` — persistent-cache hits vs total compiled layers (expect `97/97` Parakeet).
 - `fb` — per-layer NEON fallback count (0 expected; nonzero ⇒ memory pressure or shape gate).
 - `exec` — total TPU execution ms (Parakeet 56s clip ≈ `793 ms` across 485 tiles).

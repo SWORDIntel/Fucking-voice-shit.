@@ -59,7 +59,11 @@ cmd_status() {
     echo "== models =="
     adbx shell ls -la "/sdcard/Android/data/$PKG/files/" 2>/dev/null || echo "(no external model dir)"
     echo "== edgetpu cache =="
-    adbx shell ls "/data/data/$PKG/code_cache/edgetpu_nnapi_cache" 2>/dev/null | head -5 || echo "(cache empty or inaccessible)"
+    # Release builds deny shell access to /data/data/<pkg>; verify via
+    # [edgetpu:*] cache_hits in 'scripts/pixel6a.sh logs' instead.
+    adbx shell run-as "$PKG" ls code_cache/edgetpu_nnapi_cache 2>/dev/null | head -5
+    adbx shell run-as "$PKG" ls code_cache/edgetpu_nnapi_cache >/dev/null 2>&1 || \
+        echo "(inaccessible to shell - release build; use logs cache_hits)"
 }
 
 cmd_all() {

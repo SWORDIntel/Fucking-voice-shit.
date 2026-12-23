@@ -45,5 +45,10 @@ Hardware evidence for every done item: [docs/PIXEL_6A_BENCHMARKS.md](docs/PIXEL_
       touch `ggml-backend-reg.cpp`.
 - [ ] **Next-silicon port:** same `ggml-edgetpu` abstraction on Pixel 8/9 (G3/G4, NNAPI feature
       level ≥ 1000008+); re-run the probe suite before porting tiles.
+- [ ] **Bench CLI ADPF + >30 s tile-gate analysis:** 2026-12-23 on-device revalidation passed
+      (TPU engages, `cache_hits=96/97`, `fallback=0`, app boots clean, IME selected), but
+      CLI `encode` read at parity with strict CPU on a 33 s LibriSpeech clip while pure TPU
+      `exec` was only 516 ms — suspected missing ADPF clock boost in the bench CLI. Wire
+      `APerformanceHint` into `transcribe-cli` and re-baseline before trusting CLI deltas.
 - [ ] **Streaming partials:** Nemotron/Parakeet streaming decode path pinned to `cpu4..7` with
       partials displayed while EdgeTPU encoder runs; keep little cores (`cpu0..3`) for audio I/O.
