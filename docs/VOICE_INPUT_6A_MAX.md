@@ -144,13 +144,11 @@ local under `bench-build/futo-r12-routing160-20261223/`.
 
 ## Rebuilding after upstream changes
 
-The complete deployed v112 source currently lives in the ignored local FUTO and
-native checkouts. The tracked [patch bundles](patches/README.md) capture an earlier
-v101-era snapshot based on `cfdd409` / `2763a3e`; they omit later changes and are
-not a clean-clone v112 reconstruction recipe.
+The deployed v112 source is exported in the tracked [v112 patch bundles](patches/README.md),
+based on app `cfdd409` and native `2763a3e`. The clean-clone procedure applies the
+native series first, then the app series, and reconciles the replayed native
+commit because Git commit IDs can change when mail is replayed or re-signed.
 
-The build commands above assume an already prepared, verified local checkout.
-Before publishing reproducible v112 rebuild instructions, export the reviewed
-current source changes, reconcile the native submodule pointer, and verify the
-archives in a clean checkout. This documentation-only update does not modify or
-push those upstream repositories.
+The build commands above run against the prepared local checkout or a replayed
+checkout after that reconciliation. FUTO's upstream repositories remain untouched;
+the exports are published in the SWORDIntel wrapper repository.

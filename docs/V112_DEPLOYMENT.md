@@ -75,11 +75,11 @@ release retains 160 MiB. No thermal or security controls were disabled.
 See [the replay harness](APP_REPLAY_HARNESS.md) for boundaries and
 [the operator manual](VOICE_INPUT_6A_MAX.md) for configuration.
 
-## Repository and artifact scope
+## Source and patch scope
 
 `futo-voice-input/`, `models/` and `bench-build/` are ignored local directories.
-This documentation commit does not publish APKs, model weights, recordings,
-transcripts, screenshots or raw device logs.
+This repository does not publish APKs, model weights, recordings, transcripts,
+screenshots or raw device logs.
 
 Local retained paths, when present on the build workstation:
 
@@ -89,7 +89,8 @@ Local retained paths, when present on the build workstation:
   checksum receipts and pulled-APK/UI evidence.
 - Earlier experiment results under `bench-build/futo-app-20261223/results/`.
 
-The tracked [patch bundles](patches/README.md) are historical v101-era snapshots,
-**not a complete v112 source export**. Newer changes still live in the ignored
-local upstream checkouts. Refreshing and clean-clone-testing those archives is a
-separate pending task; do not claim these mboxes alone reproduce deployed v112.
+The tracked [patch bundles](patches/README.md) now export the reviewed v112 source
+series (five app commits and two native commits). Clean-clone replay was verified
+on 2026-12-25 with submodule-pointer reconciliation; replayed commit IDs can differ
+due to signatures or committer identity even when source trees match. The upstream
+FUTO repositories were not pushed.

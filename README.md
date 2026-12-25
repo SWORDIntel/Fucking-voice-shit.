@@ -4,7 +4,7 @@ Project objective: an offline speech-to-text (STT) application for the Google Pi
 
 > **Deployed voice app:** Signed production **v112** (`2.1-pixel6a-tpu-max-r12-routing160`) is installed on the Pixel 6a. See the [deployment record and measured limits](docs/V112_DEPLOYMENT.md). Parakeet's 15% target and physical microphone-to-editor acceptance remain open.
 >
-> **Repository layout:** The production FUTO fork is maintained in ignored local checkouts under `futo-voice-input/`. This tracked repository contains the standalone probe, documentation and historical patch archives; those archives alone do **not** reconstruct v112.
+> **Repository layout:** The production FUTO fork is maintained in ignored local checkouts under `futo-voice-input/`. This tracked repository contains the standalone probe, documentation and the [refreshed v112 patch archives](docs/patches/README.md), verified by clean-clone patch application and submodule-pointer reconciliation.
 >
 > **Tracked probe scope:** This codebase currently implements an offline NNAPI and Vulkan capability probe (`native/probe.c`, `app/src/main/java/org/swordintel/pixelprobe/MainActivity.java`), Android build configuration (`scripts/build-android.sh`, `app/build.gradle`), hardware inventory scripts (`scripts/inventory.sh`, `scripts/tpu-shell.sh`), and an offline ASR scoring tool (`scripts/score_asr.py`). That standalone probe **does not include** audio capture (`AudioRecord`), a microphone pipeline, or a speech recognition engine.
 

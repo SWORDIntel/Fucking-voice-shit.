@@ -1,7 +1,7 @@
 From e54eb8282d00235d539813cf465e4d0557efae06 Mon Sep 17 00:00:00 2001
 From: John Reese <intel@swordintelligence.airforce>
 Date: Mon, 21 Dec 2026 19:47:12 +0000
-Subject: [PATCH 1/4] Add EdgeTPU hybrid backend, cpu4-7 pinning and ADPF to
+Subject: [PATCH 1/5] Add EdgeTPU hybrid backend, cpu4-7 pinning and ADPF to
  JNI
 
 voiceinput.cpp opens transcribe with TRANSCRIBE_BACKEND_CPU_ACCEL and
@@ -692,7 +692,7 @@ index de89736..4cb6c70 100644
 From cc02a6dad4840e187e0186178df3e6943d708bad Mon Sep 17 00:00:00 2001
 From: John Reese <intel@swordintelligence.airforce>
 Date: Mon, 21 Dec 2026 19:47:12 +0000
-Subject: [PATCH 2/4] Add Voice Input 6a Max fDroid flavor with external
+Subject: [PATCH 2/5] Add Voice Input 6a Max fDroid flavor with external
  provisioning
 
 Side-by-side flavor org.swordintel.voiceinput.pixel6a (versionCode 101,
@@ -820,7 +820,7 @@ index 044a63a..fc1bb78 100644
 From d49c20496e79e39c77b69d7023a8f3971686c9df Mon Sep 17 00:00:00 2001
 From: John Reese <intel@swordintelligence.airforce>
 Date: Mon, 21 Dec 2026 19:47:12 +0000
-Subject: [PATCH 3/4] Default to Parakeet Unified-600 with idle eviction and
+Subject: [PATCH 3/5] Default to Parakeet Unified-600 with idle eviction and
  TPU telemetry
 
 WhisperGGML selects TRANSCRIBE_BACKEND_CPU_ACCEL with CPU fallback and
@@ -2451,7 +2451,7 @@ index 35aed27..6c445ff 100644
 From 8949f2665ed22ac0578ab1a5495c80f74d816421 Mon Sep 17 00:00:00 2001
 From: John Reese <intel@swordintelligence.airforce>
 Date: Mon, 21 Dec 2026 19:47:12 +0000
-Subject: [PATCH 4/4] Update transcribe.cpp submodule with ggml-edgetpu backend
+Subject: [PATCH 4/5] Update transcribe.cpp submodule with ggml-edgetpu backend
 
 ---
  app/src/main/cpp/transcribe.cpp | 2 +-
@@ -2464,6 +2464,649 @@ index 2763a3e..6834e7d 160000
 @@ -1 +1 @@
 -Subproject commit 2763a3e277ce18aba356ea6cefd6deb5e2bd0de8
 +Subproject commit 6834e7d55e27dd16fd715f34f765d1ca3dd5613b
+-- 
+2.47.3
+
+
+From 66a2c41cd207701bd000d8e7ffe9b134a323134d Mon Sep 17 00:00:00 2001
+From: John Reese <intel@swordintelligence.airforce>
+Date: Fri, 25 Dec 2026 08:01:21 +0000
+Subject: [PATCH 5/5] Ship v112 EdgeTPU tuning and top-app replay validation
+
+Persist the NNAPI cache by platform fingerprint, add debug-only tuned/strict-CPU arms with release-equivalent optimization and native timing logs, add the visible top-app replay harness and fixture/policy tests, archive the obsolete feature-extractor test, and update the native submodule and fDroid v112 metadata.
+---
+ app/build.gradle                              |  22 ++-
+ app/legacy-tests/feature-extractor/README.md  |  31 ++++
+ .../assets/audio.floats.bin                   | Bin
+ .../assets/features.floats.bin                | Bin
+ .../java/FeatureExtractorTestAndroid.kt       |   0
+ .../futo/voiceinput/RecognitionReplayTest.kt  | 173 ++++++++++++++++++
+ app/src/main/cpp/CMakeLists.txt               |   6 +
+ app/src/main/cpp/transcribe.cpp               |   2 +-
+ app/src/main/cpp/voiceinput.cpp               |  24 ++-
+ .../java/org/futo/voiceinput/ReplayFixture.kt |  93 ++++++++++
+ .../org/futo/voiceinput/ReplayFixtureTest.kt  |  97 ++++++++++
+ .../voiceinput/shared/whisper/ModelManager.kt |   9 +-
+ 12 files changed, 452 insertions(+), 5 deletions(-)
+ create mode 100644 app/legacy-tests/feature-extractor/README.md
+ rename app/{src/androidTest => legacy-tests/feature-extractor}/assets/audio.floats.bin (100%)
+ rename app/{src/androidTest => legacy-tests/feature-extractor}/assets/features.floats.bin (100%)
+ rename app/{src/androidTest => legacy-tests/feature-extractor}/java/FeatureExtractorTestAndroid.kt (100%)
+ create mode 100644 app/src/androidTest/java/org/futo/voiceinput/RecognitionReplayTest.kt
+ create mode 100644 app/src/replayTest/java/org/futo/voiceinput/ReplayFixture.kt
+ create mode 100644 app/src/test/java/org/futo/voiceinput/ReplayFixtureTest.kt
+
+diff --git a/app/build.gradle b/app/build.gradle
+index 84745f7..9fdd935 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -51,6 +51,12 @@ licenseList {
+     defaultVariant = "freeRelease"
+ }
+ 
++// Debug-only A/B selection; never accept backend overrides from an Intent.
++def replayBackend = providers.gradleProperty('futoTestBackend').getOrElse('tuned')
++if (!(replayBackend in ['strictCpu', 'tuned'])) {
++    throw new GradleException('futoTestBackend must be strictCpu or tuned')
++}
++
+ android {
+     namespace 'org.futo.voiceinput'
+     compileSdk 36
+@@ -97,7 +103,17 @@ android {
+     }
+ 
+     buildTypes {
++        debug {
++            buildConfigField 'String', 'REPLAY_BACKEND', '"' + replayBackend + '"'
++            externalNativeBuild.cmake.arguments "-DFUTO_TEST_STRICT_CPU=${replayBackend == 'strictCpu' ? 1 : 0}"
++            if (project.hasProperty('futoTestBackend')) {
++                // Match RelWithDebInfo release kernels; unoptimized C makes replay timings invalid.
++                externalNativeBuild.cmake.arguments '-DCMAKE_C_FLAGS_DEBUG=-O2 -g -DNDEBUG',
++                        '-DCMAKE_CXX_FLAGS_DEBUG=-O2 -g -DNDEBUG'
++            }
++        }
+         release {
++            buildConfigField 'String', 'REPLAY_BACKEND', '"production"'
+             minifyEnabled false
+             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+             signingConfig releaseSigning
+@@ -154,8 +170,8 @@ android {
+             applicationId "org.swordintel.voiceinput.pixel6a"
+             minSdk 33
+             targetSdk 36
+-            versionCode 101
+-            versionName "2.1-pixel6a-tpu-max"
++            versionCode 112
++            versionName "2.1-pixel6a-tpu-max-r12-routing160"
+             ndk {
+                 abiFilters "arm64-v8a"
+             }
+@@ -185,6 +201,8 @@ android {
+     }
+ 
+     sourceSets {
++        test.java.srcDir 'src/replayTest/java'
++        androidTest.java.srcDir 'src/replayTest/java'
+         dev {
+             // Include update checking for testing
+             java.srcDir 'src/withUpdateChecking/java'
+diff --git a/app/legacy-tests/feature-extractor/README.md b/app/legacy-tests/feature-extractor/README.md
+new file mode 100644
+index 0000000..a0eab5c
+--- /dev/null
++++ b/app/legacy-tests/feature-extractor/README.md
+@@ -0,0 +1,31 @@
++# Archived Whisper feature-extractor instrumentation test
++
++`java/FeatureExtractorTestAndroid.kt` and `assets/{audio,features}.floats.bin`
++are preserved byte-for-byte from `app/src/androidTest`. This archive is outside
++Android source sets and is not compiled or packaged. No blanket test exclusion
++has been introduced.
++
++The test references the removed `org.futo.voiceinput.ml.WhisperModel.extractor`
++JVM API (`melSpectrogram`). It cannot exercise the current native implementation.
++Its full audio-to-feature comparison against the saved Hugging Face Transformers
++output, and its empty-input check, are **not current test coverage**. Restoring
++that coverage requires a real current-frontend adapter and validated references;
++there is no fake extractor, ignored test, or weakened assertion here.
++
++The current native `transcribe_mel_unit` checks `MelFrontend` precomputed symmetric
++Hann window / zero padding, Slaney mel filterbank constants, and frame counts for
++Parakeet. It does not perform the archived full HF audio-to-feature comparison.
++Run it from the outer checkout after building its existing host target:
++
++```sh
++make -C bench-build/futo-native-20261223/host -j30 transcribe_mel_unit
++ctest --test-dir bench-build/futo-native-20261223/host -R '^transcribe_mel_unit$' --output-on-failure -j30
++```
++
++Original SHA-256 (also verified on the archived copies):
++
++```text
++9952354e4981e9d3e3df0e656f2c61314c57eb0587ab308ecd813786b7283db2  java/FeatureExtractorTestAndroid.kt
++22d472b40f913206b6917115d136306be88df3b278e77f68be5910423250fa4d  assets/audio.floats.bin
++db53a9c25013bdead55a3d335246cd6faf7cb16541d4dff34b8a3c29e0c3a9ea  assets/features.floats.bin
++```
+diff --git a/app/src/androidTest/assets/audio.floats.bin b/app/legacy-tests/feature-extractor/assets/audio.floats.bin
+similarity index 100%
+rename from app/src/androidTest/assets/audio.floats.bin
+rename to app/legacy-tests/feature-extractor/assets/audio.floats.bin
+diff --git a/app/src/androidTest/assets/features.floats.bin b/app/legacy-tests/feature-extractor/assets/features.floats.bin
+similarity index 100%
+rename from app/src/androidTest/assets/features.floats.bin
+rename to app/legacy-tests/feature-extractor/assets/features.floats.bin
+diff --git a/app/src/androidTest/java/FeatureExtractorTestAndroid.kt b/app/legacy-tests/feature-extractor/java/FeatureExtractorTestAndroid.kt
+similarity index 100%
+rename from app/src/androidTest/java/FeatureExtractorTestAndroid.kt
+rename to app/legacy-tests/feature-extractor/java/FeatureExtractorTestAndroid.kt
+diff --git a/app/src/androidTest/java/org/futo/voiceinput/RecognitionReplayTest.kt b/app/src/androidTest/java/org/futo/voiceinput/RecognitionReplayTest.kt
+new file mode 100644
+index 0000000..a1f1ecb
+--- /dev/null
++++ b/app/src/androidTest/java/org/futo/voiceinput/RecognitionReplayTest.kt
+@@ -0,0 +1,173 @@
++package org.futo.voiceinput
++
++import android.content.Intent
++import android.os.Debug
++import android.os.SystemClock
++import android.view.WindowManager
++import android.view.inputmethod.EditorInfo
++import android.view.inputmethod.InputConnection
++import android.widget.EditText
++import androidx.test.platform.app.InstrumentationRegistry
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.receiveAsFlow
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.runBlocking
++import org.futo.voiceinput.settings.SettingsActivity
++import org.futo.voiceinput.shared.lookupModel
++import org.futo.voiceinput.shared.types.InferenceState
++import org.futo.voiceinput.shared.types.Language
++import org.futo.voiceinput.shared.types.ModelInferenceCallback
++import org.futo.voiceinput.shared.whisper.DecodingConfiguration
++import org.futo.voiceinput.shared.whisper.MultiModelRunConfiguration
++import org.futo.voiceinput.shared.whisper.MultiModelRunner
++import org.json.JSONArray
++import org.json.JSONObject
++import org.junit.Assert.assertEquals
++import org.junit.Test
++import java.io.File
++
++/** Diagnostic replay only: no AudioRecord, VAD, mic release, IME service or cross-process editor. */
++class RecognitionReplayTest {
++    private fun readMemory(): JSONObject {
++        val status = File("/proc/self/status").readLines()
++        fun kilobytes(lines: List<String>, field: String): Long = lines
++            .first { it.startsWith("$field:") }
++            .substringAfter(':').trim().substringBefore(' ').toLong().also { check(it > 0) }
++        val pss = Debug.getPss()
++        check(pss > 0) { "Missing process PSS" }
++        return JSONObject()
++            .put("processVmHwmKiB", kilobytes(status, "VmHWM"))
++            .put("processRssKiB", kilobytes(status, "VmRSS"))
++            .put("processPssKiB", pss)
++            .put("systemMemAvailableKiB", kilobytes(File("/proc/meminfo").readLines(), "MemAvailable"))
++    }
++
++    @Test fun replayToLocalEditor() = runBlocking {
++        check(BuildConfig.DEBUG) { "Replay requires a debug test build" }
++        val instrumentation = InstrumentationRegistry.getInstrumentation()
++        val context = instrumentation.targetContext
++        val appVersionCode = context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
++        val args = InstrumentationRegistry.getArguments()
++        val modelId = requireNotNull(args.getString("replayModel")) { "Specify replayModel (installed model id)" }
++        val rounds = (args.getString("replayRounds") ?: "3").toInt().also { require(it in 2..10) }
++        val tier = (args.getString("replayTier") ?: "1").toInt().also { require(it in 0..3) }
++        val model = requireNotNull(lookupModel(modelId)) { "Unknown model id: $modelId" }
++        check(model.exists(context)) { "Model missing; replay never downloads models" }
++        val fixtureDir = File(context.filesDir, "replay")
++        val manifest = File(fixtureDir, "manifest.tsv")
++        require(manifest.length() in 1..65536) { "Missing or oversized replay/manifest.tsv" }
++        val clips = ReplayFixture.manifest(manifest.readText())
++        val output = File(context.filesDir, "replay-results.ndjson")
++        val manager = checkNotNull(CrashLoggingApplication.getModelManager(context))
++        val runner = MultiModelRunner(manager)
++        val config = MultiModelRunConfiguration(model, emptyMap())
++        val decoding = DecodingConfiguration(emptyList(), setOf(Language.English), false, tier)
++        var editor: EditText? = null
++        var connection: InputConnection? = null
++        instrumentation.runOnMainSync {
++            editor = EditText(context).apply { inputType = android.text.InputType.TYPE_CLASS_TEXT }
++            connection = editor!!.onCreateInputConnection(EditorInfo())
++            checkNotNull(connection) { "Local editor has no InputConnection" }
++        }
++        val visibleHost = instrumentation.startActivitySync(
++            Intent(context, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++        )
++        try {
++            instrumentation.runOnMainSync {
++                visibleHost.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++            }
++            instrumentation.waitForIdleSync()
++            check(File("/proc/self/cpuset").readText().trim() == "/top-app") {
++                "Visible replay host is not in the measured Pixel 6a keyboard CPU group"
++            }
++            for (clip in clips) {
++                val file = File(fixtureDir, clip.file)
++                require(file.length() in 46..ReplayFixture.MAX_WAV_BYTES.toLong()) { "Missing or oversized ${clip.file}" }
++                val samples = ReplayFixture.pcm16(file.readBytes(), clip.sha256)
++                manager.cleanUp() // Model eviction, NOT OS page-cache or persistent NNAPI-cache eviction.
++                for (round in 0 until rounds) {
++                    instrumentation.runOnMainSync { editor!!.setText("") }
++                    val start = SystemClock.elapsedRealtimeNanos()
++                    runner.preload(config)
++                    val feedStart = SystemClock.elapsedRealtimeNanos()
++                    var eof = 0L
++                    val result: String = coroutineScope {
++                        // shortcut: <=60 s queued audio; revisit queue policy before allowing longer clips.
++                        val frames = Channel<FloatArray>(Channel.UNLIMITED)
++                        val producer = launch(Dispatchers.Default) {
++                            try {
++                                var offset = 0
++                                while (offset < samples.size) {
++                                    val end = minOf(offset + 320, samples.size)
++                                    // Pace independently of inference: emulate 20 ms capture blocks, no dropped tail.
++                                    val due = feedStart + end * 1_000_000_000L / 16000
++                                    val remaining = due - SystemClock.elapsedRealtimeNanos()
++                                    if (remaining > 0) delay((remaining + 999999) / 1000000)
++                                    frames.send(samples.copyOfRange(offset, end))
++                                    offset = end
++                                }
++                                eof = SystemClock.elapsedRealtimeNanos()
++                            } finally { frames.close() }
++                        }
++                        try {
++                            runner.run(frames.receiveAsFlow(), config, decoding, object : ModelInferenceCallback {
++                                override fun updateStatus(state: InferenceState) { }
++                                override fun languageDetected(language: Language) { }
++                                override fun partialResult(string: String) {
++                                    instrumentation.runOnMainSync { connection!!.setComposingText(string, 1) }
++                                }
++                            })
++                        } finally { producer.cancel(); producer.join(); frames.cancel() }
++                    }
++                    val resultTime = SystemClock.elapsedRealtimeNanos()
++                    var committed = 0L
++                    instrumentation.runOnMainSync {
++                        check(connection!!.commitText(result, 1)) { "Editor rejected commit" }
++                        assertEquals("Committed text differs from inference result", result, editor!!.text.toString())
++                        committed = SystemClock.elapsedRealtimeNanos()
++                    }
++                    val timing = ReplayTiming(start, feedStart, eof, resultTime, committed)
++                    val cpuset = File("/proc/self/cpuset").readText().trim()
++                    check(cpuset == "/top-app") { "Replay lost foreground CPU placement: $cpuset" }
++                    // Threads can exit while this post-timing diagnostic snapshot is read.
++                    val cpuMasks = File("/proc/self/task").listFiles().orEmpty().mapNotNull { task ->
++                        runCatching {
++                            File(task, "status").useLines { lines ->
++                                lines.firstOrNull { it.startsWith("Cpus_allowed_list:") }
++                                    ?.substringAfter(':')?.trim()
++                            }
++                        }.getOrNull()
++                    }.distinct().sorted()
++                    val record = JSONObject()
++                        .put("schema", 1).put("metric", "paced_feed_eof_to_local_editor_commit")
++                        .put("backend", BuildConfig.REPLAY_BACKEND).put("model", modelId).put("tier", tier)
++                        .put("executionContext", "visible_settings_host_top_app")
++                        .put("appVersionCode", appVersionCode).put("memoryAfter", readMemory())
++                        .put("processCpuset", cpuset).put("threadCpuMasks", JSONArray(cpuMasks))
++                        .put("modelKey", model.key(context).toString())
++                        .put("clip", clip.id).put("wavSha256", clip.sha256).put("samples", samples.size)
++                        .put("round", round).put("loadState", if (round == 0) "first_after_model_eviction" else "warm")
++                        .put("loadNs", feedStart - start).put("feedNs", eof - feedStart)
++                        .put("eofToResultNs", resultTime - eof).put("resultToCommitNs", committed - resultTime)
++                        .put("eofToCommitNs", timing.eofToCommitNs).put("startToCommitNs", timing.startToCommitNs)
++                        .put("reference", clip.reference).put("text", result)
++                        .put("wordErrors", ReplayFixture.wordErrors(clip.reference, result))
++                        .put("referenceWords", ReplayFixture.words(clip.reference).size)
++                    output.appendText(record.toString() + "\n")
++                    instrumentation.sendStatus(0, android.os.Bundle().apply { putString("replay", record.toString()) })
++                }
++            }
++        } catch (error: Throwable) {
++            output.appendText(JSONObject().put("schema", 1).put("error", error.javaClass.name)
++                .put("message", error.message).put("backend", BuildConfig.REPLAY_BACKEND).toString() + "\n")
++            throw error
++        } finally {
++            try { manager.cleanUp() }
++            finally { instrumentation.runOnMainSync { visibleHost.finish() } }
++        }
++    }
++
++}
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index 872ec73..4648a0e 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -14,6 +14,11 @@ project("voiceinput")
+ 
+ set(SKBUILD ON)
+ 
++set(FUTO_TEST_STRICT_CPU "0" CACHE STRING "Debug replay: bypass all accelerator backends")
++if(NOT FUTO_TEST_STRICT_CPU MATCHES "^(0|1)$")
++    message(FATAL_ERROR "FUTO_TEST_STRICT_CPU must be 0 or 1")
++endif()
++
+ set(FUTO_INFERENCE_THREADS "4" CACHE STRING "Session threads: 0 (auto), 2, 3 or 4")
+ set_property(CACHE FUTO_INFERENCE_THREADS PROPERTY STRINGS 0 2 3 4)
+ set(FUTO_INFERENCE_AFFINITY "1" CACHE STRING "Caller-thread affinity: 0 (none) or 1 (CPUs 4-7)")
+@@ -60,6 +65,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
+     jni_common.cpp)
+ 
+ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
++    FUTO_TEST_STRICT_CPU=${FUTO_TEST_STRICT_CPU}
+     FUTO_INFERENCE_THREADS=${FUTO_INFERENCE_THREADS}
+     FUTO_INFERENCE_AFFINITY=${FUTO_INFERENCE_AFFINITY})
+ 
+diff --git a/app/src/main/cpp/transcribe.cpp b/app/src/main/cpp/transcribe.cpp
+index 6834e7d..097d658 160000
+--- a/app/src/main/cpp/transcribe.cpp
++++ b/app/src/main/cpp/transcribe.cpp
+@@ -1 +1 @@
+-Subproject commit 6834e7d55e27dd16fd715f34f765d1ca3dd5613b
++Subproject commit 097d6582d8bbfbdb43fa2d87ffd3e2650bf0cde7
+diff --git a/app/src/main/cpp/voiceinput.cpp b/app/src/main/cpp/voiceinput.cpp
+index 4cb6c70..30105bf 100644
+--- a/app/src/main/cpp/voiceinput.cpp
++++ b/app/src/main/cpp/voiceinput.cpp
+@@ -192,7 +192,8 @@ static jlong WhisperGGML_open(JNIEnv *env, jclass clazz, jstring model_dir) {
+     transcribe_init_backends_default();
+     struct transcribe_model_load_params mlparams;
+     transcribe_model_load_params_init(&mlparams);
+-    mlparams.backend = TRANSCRIBE_BACKEND_CPU_ACCEL;
++    mlparams.backend = FUTO_TEST_STRICT_CPU ? TRANSCRIBE_BACKEND_CPU : TRANSCRIBE_BACKEND_CPU_ACCEL;
++    AKLOGI("[replay] compiled_backend=%s", FUTO_TEST_STRICT_CPU ? "strictCpu" : "tuned");
+ 
+     struct transcribe_session_params sparams;
+     transcribe_session_params_init(&sparams);
+@@ -377,6 +378,7 @@ static jstring WhisperGGML_infer(JNIEnv *env, jobject instance, jlong handle, jf
+     const auto infer_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+         std::chrono::steady_clock::now() - infer_t0).count();
+     adpf_report_duration(state, infer_ns);
++    transcribe_print_timings(state->session);
+     log_edgetpu_stats("infer");
+     AKLOGI("[whisper] infer finished status=%d samples=%d wall=%.1f ms audio=%.2f s xRT=%.2f",
+            (int)result, num_samples, (double)infer_ns / 1e6,
+@@ -410,6 +412,20 @@ static jstring WhisperGGML_infer(JNIEnv *env, jobject instance, jlong handle, jf
+         return 0;
+     }
+ 
++    // Later encoder windows and temperature retries also count toward decode wall time.
++    const int chunks = transcribe_get_whisper_chunk_count(state->session);
++    for (int i = 0; i < chunks; ++i) {
++        transcribe_whisper_chunk_trace trace;
++        transcribe_whisper_chunk_trace_init(&trace);
++        const auto trace_status = transcribe_get_whisper_chunk_trace(state->session, i, &trace);
++        if (trace_status != TRANSCRIBE_OK) {
++            AKLOGE("[whisper:chunk] trace read failed: %s", transcribe_status_string(trace_status));
++            break;
++        }
++        AKLOGI("[whisper:chunk] index=%d t0=%lld t1=%lld temp=%.2f fallbacks=%d no_speech=%d",
++               i, (long long)trace.t0_ms, (long long)trace.t1_ms,
++               (double)trace.temperature_used, trace.n_fallbacks, (int)trace.no_speech_triggered);
++    }
+     auto txt = transcribe_full_text(state->session);
+     return string2jstring(env, txt);
+ }
+@@ -627,10 +643,16 @@ static jstring WhisperGGML_stopStream(JNIEnv *env, jobject instance, jlong handl
+     transcribe_status status;
+     struct transcribe_stream_update result;
+     transcribe_stream_update_init(&result);
++    AKLOGI("[stream:finalize] begin");
++    transcribe_print_timings(state->session);
++    const auto finalize_t0 = std::chrono::steady_clock::now();
+     if((status = transcribe_stream_finalize(state->session, &result)) != TRANSCRIBE_OK) {
+         AKLOGE("stream finalize failed! %s", transcribe_status_string(status));
+         return nullptr;
+     }
++    AKLOGI("[stream:finalize] wall=%.3f ms", std::chrono::duration<double, std::milli>(
++        std::chrono::steady_clock::now() - finalize_t0).count());
++    transcribe_print_timings(state->session);
+     log_edgetpu_stats("stream");
+ 
+     struct transcribe_stream_text text_result;
+diff --git a/app/src/replayTest/java/org/futo/voiceinput/ReplayFixture.kt b/app/src/replayTest/java/org/futo/voiceinput/ReplayFixture.kt
+new file mode 100644
+index 0000000..d72b8ee
+--- /dev/null
++++ b/app/src/replayTest/java/org/futo/voiceinput/ReplayFixture.kt
+@@ -0,0 +1,93 @@
++package org.futo.voiceinput
++
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.security.MessageDigest
++import java.util.Locale
++
++internal data class ReplayClip(val id: String, val file: String, val sha256: String, val reference: String)
++
++internal object ReplayFixture {
++    const val MAX_PCM_BYTES = 60 * 16000 * 2
++    const val MAX_WAV_BYTES = MAX_PCM_BYTES + 44 + 65536 // 60 s PCM16 mono + bounded RIFF metadata
++
++    fun manifest(text: String): List<ReplayClip> {
++        require(text.length <= 65536) { "Manifest exceeds 64 KiB" }
++        val clips = text.lineSequence().filter { it.isNotBlank() && !it.startsWith("#") }.map { line ->
++            val fields = line.split('\t')
++            require(fields.size == 4) { "Expected id, filename, sha256, full-clip reference TSV" }
++            val (id, file, hash, reference) = fields
++            require(id.matches(Regex("[A-Za-z0-9_-]+"))) { "Invalid clip id" }
++            require(file.matches(Regex("[A-Za-z0-9_-]+\\.wav"))) { "Unsafe WAV filename" }
++            require(hash.matches(Regex("[a-f0-9]{64}"))) { "Invalid SHA-256" }
++            require(words(reference).isNotEmpty()) { "Empty reference" }
++            ReplayClip(id, file, hash, reference)
++        }.toList()
++        require(clips.size in 1..32) { "Expected 1..32 full clips" }
++        require(clips.map { it.id }.toSet().size == clips.size) { "Duplicate clip id" }
++        require(clips.map { it.file }.toSet().size == clips.size) { "Duplicate WAV file" }
++        return clips
++    }
++
++    fun pcm16(bytes: ByteArray, expectedSha256: String): FloatArray {
++        require(bytes.size in 46..MAX_WAV_BYTES && bytes.size % 2 == 0) { "Invalid WAV size" }
++        val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
++        require(actual == expectedSha256) { "WAV SHA-256 mismatch" }
++        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
++        fun tag(offset: Int, value: String) = value.indices.all { bytes[offset + it] == value[it].code.toByte() }
++        require(tag(0, "RIFF") && tag(8, "WAVE") && b.getInt(4) == bytes.size - 8) { "Invalid RIFF size or magic" }
++        var offset = 12
++        var hasFormat = false
++        var dataOffset = -1
++        var dataSize = 0
++        while (offset < bytes.size) {
++            require(bytes.size - offset >= 8) { "Truncated RIFF chunk" }
++            val length = b.getInt(offset + 4).toLong() and 0xffffffffL
++            val start = offset + 8
++            val end = start.toLong() + length + (length % 2)
++            require(end <= bytes.size) { "Truncated RIFF chunk data" }
++            if (tag(offset, "fmt ")) {
++                require(!hasFormat && length >= 16) { "Missing or duplicate PCM format" }
++                require(b.getShort(start).toInt() == 1 && b.getShort(start + 2).toInt() == 1 &&
++                    b.getInt(start + 4) == 16000 && b.getInt(start + 8) == 32000 &&
++                    b.getShort(start + 12).toInt() == 2 && b.getShort(start + 14).toInt() == 16) { "Expected PCM16 mono 16 kHz" }
++                hasFormat = true
++            } else if (tag(offset, "data")) {
++                require(dataOffset < 0 && length in 2L..MAX_PCM_BYTES.toLong() && length % 2 == 0L) { "Invalid or duplicate PCM data" }
++                dataOffset = start
++                dataSize = length.toInt()
++            }
++            offset = end.toInt()
++        }
++        require(hasFormat && dataOffset >= 0) { "Missing PCM format or data" }
++        return FloatArray(dataSize / 2) { b.getShort(dataOffset + it * 2) / 32768.0f }
++    }
++
++    fun words(text: String): List<String> = Regex("[a-z0-9]+(?:'[a-z0-9]+)?")
++        .findAll(text.lowercase(Locale.ROOT)).map { it.value }.toList()
++
++    fun wordErrors(reference: String, hypothesis: String): Int {
++        val ref = words(reference)
++        val hyp = words(hypothesis)
++        var previous = IntArray(hyp.size + 1) { it }
++        ref.forEachIndexed { i, word ->
++            val row = IntArray(hyp.size + 1)
++            row[0] = i + 1
++            hyp.forEachIndexed { j, other ->
++                row[j + 1] = minOf(row[j] + 1, previous[j + 1] + 1, previous[j] + if (word == other) 0 else 1)
++            }
++            previous = row
++        }
++        return previous.last()
++    }
++}
++
++internal data class ReplayTiming(val startNs: Long, val feedStartNs: Long, val eofNs: Long, val resultNs: Long, val commitNs: Long) {
++    init {
++        require(startNs > 0 && startNs <= feedStartNs && feedStartNs <= eofNs && eofNs <= resultNs && resultNs <= commitNs) {
++            "Missing or nonmonotonic replay timestamps"
++        }
++    }
++    val eofToCommitNs get() = commitNs - eofNs
++    val startToCommitNs get() = commitNs - startNs
++}
+diff --git a/app/src/test/java/org/futo/voiceinput/ReplayFixtureTest.kt b/app/src/test/java/org/futo/voiceinput/ReplayFixtureTest.kt
+new file mode 100644
+index 0000000..cc4fccf
+--- /dev/null
++++ b/app/src/test/java/org/futo/voiceinput/ReplayFixtureTest.kt
+@@ -0,0 +1,97 @@
++package org.futo.voiceinput
++
++import org.junit.Assert.*
++import org.junit.Test
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.security.MessageDigest
++
++class ReplayFixtureTest {
++    private val hash = "a".repeat(64)
++    private fun rejects(block: () -> Unit) {
++        try { block(); fail("Expected validation failure") } catch (_: IllegalArgumentException) { }
++    }
++    private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
++    private fun wav(): ByteArray {
++        val b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN)
++        b.put("RIFF".toByteArray()).putInt(40).put("WAVEfmt ".toByteArray()).putInt(16)
++        b.putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
++        b.put("data".toByteArray()).putInt(4).putShort(Short.MIN_VALUE).putShort(Short.MAX_VALUE)
++        return b.array()
++    }
++
++    @Test fun manifestValidatesPathsReferencesAndDuplicates() {
++        val line = "clip\tclip.wav\t$hash\tThe complete sentence."
++        assertEquals("The complete sentence.", ReplayFixture.manifest("# source\n$line\n").single().reference)
++        rejects { ReplayFixture.manifest(line.replace("clip.wav", "../clip.wav")) }
++        rejects { ReplayFixture.manifest("$line\n$line") }
++        rejects { ReplayFixture.manifest(line.replace(hash, "bad")) }
++        rejects { ReplayFixture.manifest("clip\tclip.wav\t$hash\t...") }
++        rejects { ReplayFixture.manifest("") }
++        rejects { ReplayFixture.manifest("#".repeat(65537)) }
++    }
++
++    @Test fun pcmNormalizesSignedSamplesWithoutTruncation() {
++        val wav = wav()
++        val samples = ReplayFixture.pcm16(wav, sha(wav))
++        assertArrayEquals(floatArrayOf(-1f, 32767f / 32768f), samples, 0f)
++    }
++
++    @Test fun pcmRejectsHashFormatRateAndLengthErrors() {
++        val wav = wav()
++        rejects { ReplayFixture.pcm16(wav, hash) }
++        for (offset in listOf(0, 4, 16, 20, 22, 24, 28, 32, 34, 36, 40)) {
++            val invalid = wav.copyOf().also { it[offset] = (it[offset] + 1).toByte() }
++            rejects { ReplayFixture.pcm16(invalid, sha(invalid)) }
++        }
++        val truncated = wav.copyOf(47)
++        rejects { ReplayFixture.pcm16(truncated, sha(truncated)) }
++        rejects { ReplayFixture.pcm16(ByteArray(ReplayFixture.MAX_WAV_BYTES + 2), hash) }
++    }
++
++    @Test fun pcmSkipsMetadataAndRejectsMalformedChunks() {
++        val wav = wav()
++        // Odd-sized unknown chunks include a mandatory pad byte.
++        val metadata = ByteBuffer.allocate(10).order(ByteOrder.LITTLE_ENDIAN)
++            .put("LIST".toByteArray()).putInt(1).put(42.toByte()).put(0.toByte()).array()
++        val withMetadata = wav.copyOfRange(0, 36) + metadata + wav.copyOfRange(36, wav.size)
++        ByteBuffer.wrap(withMetadata).order(ByteOrder.LITTLE_ENDIAN).putInt(4, withMetadata.size - 8)
++        assertArrayEquals(ReplayFixture.pcm16(wav, sha(wav)), ReplayFixture.pcm16(withMetadata, sha(withMetadata)), 0f)
++        val oversized = withMetadata.copyOf()
++        ByteBuffer.wrap(oversized).order(ByteOrder.LITTLE_ENDIAN).putInt(40, -1)
++        rejects { ReplayFixture.pcm16(oversized, sha(oversized)) }
++        val duplicateData = wav + wav.copyOfRange(36, wav.size)
++        ByteBuffer.wrap(duplicateData).order(ByteOrder.LITTLE_ENDIAN).putInt(4, duplicateData.size - 8)
++        rejects { ReplayFixture.pcm16(duplicateData, sha(duplicateData)) }
++        val duplicateFormat = wav + wav.copyOfRange(12, 36)
++        ByteBuffer.wrap(duplicateFormat).order(ByteOrder.LITTLE_ENDIAN).putInt(4, duplicateFormat.size - 8)
++        rejects { ReplayFixture.pcm16(duplicateFormat, sha(duplicateFormat)) }
++    }
++
++    @Test fun pcmAcceptsSixtySecondsAndRejectsOneExtraSample() {
++        val max = wav().copyOf(44 + ReplayFixture.MAX_PCM_BYTES)
++        ByteBuffer.wrap(max).order(ByteOrder.LITTLE_ENDIAN)
++            .putInt(4, max.size - 8).putInt(40, ReplayFixture.MAX_PCM_BYTES)
++        assertEquals(960000, ReplayFixture.pcm16(max, sha(max)).size)
++        val tooLong = max.copyOf(max.size + 2)
++        ByteBuffer.wrap(tooLong).order(ByteOrder.LITTLE_ENDIAN)
++            .putInt(4, tooLong.size - 8).putInt(40, ReplayFixture.MAX_PCM_BYTES + 2)
++        rejects { ReplayFixture.pcm16(tooLong, sha(tooLong)) }
++    }
++
++    @Test fun wordScoringIncludesInsertionDeletionAndSubstitution() {
++        assertEquals(0, ReplayFixture.wordErrors("Don't stop, Alice!", "don't STOP alice"))
++        assertEquals(1, ReplayFixture.wordErrors("one two", "one three"))
++        assertEquals(2, ReplayFixture.wordErrors("one two", ""))
++        assertEquals(1, ReplayFixture.wordErrors("one two", "one extra two"))
++    }
++
++    @Test fun timingRequiresEveryOrderedBoundary() {
++        val timing = ReplayTiming(10, 20, 30, 40, 50)
++        assertEquals(20L, timing.eofToCommitNs)
++        assertEquals(40L, timing.startToCommitNs)
++        rejects { ReplayTiming(10, 20, 0, 40, 50) }
++        rejects { ReplayTiming(10, 20, 40, 30, 50) }
++        rejects { ReplayTiming(10, 20, 30, 50, 40) }
++    }
++}
+diff --git a/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt b/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt
+index b96ced5..a38a69c 100644
+--- a/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt
++++ b/shared/src/main/java/org/futo/voiceinput/shared/whisper/ModelManager.kt
+@@ -1,6 +1,7 @@
+ package org.futo.voiceinput.shared.whisper
+ 
+ import android.content.Context
++import android.os.Build
+ import android.util.Log
+ import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.currentCoroutineContext
+@@ -10,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+ import org.futo.voiceinput.shared.ggml.WhisperGGML
+ import org.futo.voiceinput.shared.types.ModelLoader
++import java.security.MessageDigest
+ 
+ class ModelManager(val context: Context) {
+     private val stateLock = Any()
+@@ -40,8 +42,13 @@ class ModelManager(val context: Context) {
+             }
+         }
+ 
+-        val tpuCacheDir = context.codeCacheDir.resolve("edgetpu_nnapi_cache").apply { mkdirs() }
++        // Opaque driver data should survive app updates, but not a platform-build change.
++        val platformKey = MessageDigest.getInstance("SHA-256")
++            .digest(Build.FINGERPRINT.toByteArray(Charsets.UTF_8))
++            .joinToString("") { "%02x".format(it) }
++        val tpuCacheDir = context.cacheDir.resolve("edgetpu_nnapi_cache/$platformKey").apply { mkdirs() }
+         WhisperGGML.setCacheDir(tpuCacheDir.absolutePath)
++        Log.d("ModelManager", "NNAPI cache: ${tpuCacheDir.absolutePath}")
+ 
+         val loaded = model.loadGGML(context)
+         try {
 -- 
 2.47.3
 

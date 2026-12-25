@@ -108,8 +108,10 @@ Current deployment and validation scope: [v112 summary](docs/V112_DEPLOYMENT.md)
       `bench-build/futo-r12-routing160-20261223/deploy/DEPLOYMENT.md`.
 
 - [x] Document v112 deployment and validation scope without raw phone data.
-- [ ] Refresh and clean-clone-test the historical patch archives before claiming
-      they reproduce deployed v112; current source changes remain in ignored clones.
+- [x] Export the reviewed v112 app/native commits into refreshed binary-capable
+      patch bundles, verify clean-clone application and reconciled source-tree
+      equality, and publish them in the SWORDIntel repo (upstream FUTO remotes
+      untouched). Replayed commit IDs can differ when signatures/committers differ.
 
 ## Host package preparation (not hardware acceptance)
 

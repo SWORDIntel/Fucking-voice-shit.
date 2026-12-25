@@ -1,40 +1,66 @@
-# Historical patch bundles
+# Voice Input 6a Max v112 patch bundles
 
-These archives preserve an earlier **v101-era snapshot**, based on
-`futo-org/voice-input` at `cfdd409` and its `transcribe.cpp` submodule at `2763a3e`.
-They are **not a complete v112 source export**: later cache, CPU-pool, routing and
-replay-test changes still live in ignored local checkouts. See the
-[current deployment record](../V112_DEPLOYMENT.md).
+These archives export the reviewed local Voice Input 6a Max changes as of the
+v112 deployment: **five app commits** on `futo-org/voice-input` base `cfdd409`
+and **two native `transcribe.cpp` commits** on base `2763a3e`. They were generated
+from local commit trees `66a2c41` (app) and `097d658` (native).
 
-| File | Repository | Archived contents |
+| File | Repository | Exported commits |
 |---|---|---|
-| `futo-voice-input-6a-max.mbox` | `futo-voice-input` | Four earlier commits: JNI EdgeTPU wiring/pinning/ADPF, fDroid flavor and provisioning, Parakeet default/eviction/telemetry, native submodule pointer. |
-| `transcribe-cpp-edgetpu.mbox` | Native `transcribe.cpp` submodule | One earlier `ggml-edgetpu` NNAPI ACCEL backend commit. |
+| `futo-voice-input-6a-max.mbox` | `futo-voice-input` | EdgeTPU JNI integration/pinning/ADPF; fDroid flavor; Parakeet default/eviction/telemetry; native submodule updates; v112 cache, replay harness, strict-CPU debug arm and metadata. |
+| `transcribe-cpp-edgetpu.mbox` | Native `transcribe.cpp` submodule | NNAPI ACCEL backend; hybrid CPU-pool/fallback/routing fixes, model-scoped weight-budget hook and focused tests. |
 
-## Historical replay
+For byte-for-byte source preservation, the patch exports exclude ignored build
+products, APKs, model weights, recordings, logs and device screenshots. The app
+series preserves the obsolete feature-extractor test snapshot as a rename inside
+`app/legacy-tests/`.
 
-Initialize the native submodule at the archived base before applying its patch;
-apply the native archive before the parent archive that records a native commit
-pointer. Replaying mail can produce different commit IDs, so reconcile the parent
-pointer with the reconstructed native commit. Do not use these historical bundles
-as a v112 clean-clone recipe or expect a clone to fetch unpublished local commits.
+The public SWORDIntel repository carries these patch exports; the upstream FUTO
+repositories are read-only upstreams and were not pushed. Local checkouts may
+contain retained benchmark assets not present here.
 
-## Preparing a future current export
+## Clean-clone replay (verified for v112)
 
-Review and commit the intended native changes first, then the app changes and
-native pointer in their local repositories. Merely running `format-patch` excludes
-all uncommitted working-tree changes and therefore does not currently capture v112.
-Do not push those repositories' upstream remotes as a side effect of a docs update.
-
-After the reviewed changes are committed, the archive commands from this wrapper
-repository root are:
+Run from the wrapper repository root after cloning it. This initializes the
+native submodule at its base, applies both series, and reconciles the replayed
+native commit into the superproject:
 
 ```sh
-git -C futo-voice-input format-patch cfdd409..HEAD --stdout > docs/patches/futo-voice-input-6a-max.mbox
-git -C futo-voice-input/app/src/main/cpp/transcribe.cpp format-patch 2763a3e..HEAD --stdout > docs/patches/transcribe-cpp-edgetpu.mbox
+git clone https://github.com/futo-org/voice-input.git futo-voice-input
+git -C futo-voice-input checkout cfdd409
+git -C futo-voice-input submodule update --init app/src/main/cpp/transcribe.cpp
+
+git -C futo-voice-input/app/src/main/cpp/transcribe.cpp am --committer-date-is-author-date "$PWD/docs/patches/transcribe-cpp-edgetpu.mbox"
+git -C futo-voice-input am --committer-date-is-author-date "$PWD/docs/patches/futo-voice-input-6a-max.mbox"
+
+# Replayed commits can receive new IDs/signatures. Point the final app commit at
+# the newly replayed native commit.
+git -C futo-voice-input add app/src/main/cpp/transcribe.cpp
+git -C futo-voice-input commit --amend --no-edit
 ```
 
-A refreshed export still needs a clean-checkout application/build test, reconciled
-submodule references and the release verification described in the deployment
-record before it can be called a reproducible v112 source bundle. That work is
-pending; this documentation commit does not change the mbox files.
+`git am` requires a configured Git identity. `--committer-date-is-author-date`
+keeps author/committer timestamps aligned when reproducing the source; replayed
+commit IDs still differ when signing or committer identity differs from the
+original commits. The amends step is therefore required even if all patches apply.
+
+The 2026-12-25 clean-clone check applied both mboxes without source conflicts,
+reconciled the submodule link, and verified the replayed native tree equals the
+reviewed native tree. Every tracked app tree entry except the replayed gitlink
+matched the reviewed app tree, and the reconciled gitlink (and native submodule
+tree) matched the replayed native commit. A full Android APK rebuild was not rerun
+for that export check; the deployed v112 APK and its native unit/smoke evidence
+were verified separately.
+
+## Regenerating the exports
+
+After committing reviewed native changes first and then the app change recording
+the new submodule pointer, regenerate from the wrapper root:
+
+```sh
+git -C futo-voice-input/app/src/main/cpp/transcribe.cpp format-patch --binary 2763a3e..HEAD --stdout > docs/patches/transcribe-cpp-edgetpu.mbox
+git -C futo-voice-input format-patch --binary cfdd409..HEAD --stdout > docs/patches/futo-voice-input-6a-max.mbox
+```
+
+Use `--binary` so added/removed binary fixtures remain applicable. Re-run the
+clean-clone check and update the recorded commit IDs after any new export.

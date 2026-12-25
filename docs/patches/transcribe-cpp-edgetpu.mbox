@@ -1,7 +1,7 @@
 From 6834e7d55e27dd16fd715f34f765d1ca3dd5613b Mon Sep 17 00:00:00 2001
 From: John Reese <intel@swordintelligence.airforce>
 Date: Mon, 21 Dec 2026 19:47:06 +0000
-Subject: [PATCH] Add ggml-edgetpu NNAPI accelerator backend
+Subject: [PATCH 1/2] Add ggml-edgetpu NNAPI accelerator backend
 
 GGML_BACKEND_DEVICE_TYPE_ACCEL backend targeting google-edgetpu v2.0
 (Darwinn AIDL) on Pixel 6a. CONV_2D 1x1 QUANT8_SYMM_PER_CHANNEL ops via
@@ -1351,6 +1351,944 @@ index 0000000..1ed1d9a
 +void               ggml_backend_edgetpu_reset_stats(void) {}
 +
 +#endif
+-- 
+2.47.3
+
+
+From 097d6582d8bbfbdb43fa2d87ffd3e2650bf0cde7 Mon Sep 17 00:00:00 2001
+From: John Reese <intel@swordintelligence.airforce>
+Date: Fri, 25 Dec 2026 08:01:05 +0000
+Subject: [PATCH 2/2] Fix hybrid fallback routing and retain a sleeping CPU
+ pool
+
+Reuse a grow-only private CPU pool (poll=0) while preserving borrowed pools, run known rejected weights directly on CPU via optional per-instance support, add the model-scoped Unified weight budget hook, and cover routing, numerical parity, pool lifecycle, and policy with focused tests.
+---
+ ggml/include/ggml-backend.h             |   2 +
+ ggml/src/ggml-backend.cpp               |  12 +-
+ ggml/src/ggml-cpu/ggml-cpu.cpp          |  38 +++-
+ ggml/src/ggml-edgetpu.cpp               |  51 ++++-
+ src/arch/parakeet/model.cpp             |   6 +-
+ src/transcribe-load-common.cpp          |  22 ++
+ src/transcribe-load-common.h            |   4 +
+ tests/CMakeLists.txt                    |  23 ++
+ tests/backend_cpu_threadpool_unit.cpp   | 267 ++++++++++++++++++++++++
+ tests/backend_instance_support_unit.cpp | 119 +++++++++++
+ tests/backend_model_policy_unit.cpp     | 165 +++++++++++++++
+ 11 files changed, 702 insertions(+), 7 deletions(-)
+ create mode 100644 tests/backend_cpu_threadpool_unit.cpp
+ create mode 100644 tests/backend_instance_support_unit.cpp
+ create mode 100644 tests/backend_model_policy_unit.cpp
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 2924fdb..ae31162 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -209,6 +209,8 @@ extern "C" {
+ 
+     // Split buffer type for tensor parallelism (old)
+     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
++    // Optionally narrow device support for one backend instance; must not add unsupported operations.
++    typedef bool                         (*ggml_backend_supports_op_instance_t)(ggml_backend_t backend, const struct ggml_tensor * op);
+     // Set the number of threads for the backend
+     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
+     // Get additional buffer types provided by the device (returns a NULL-terminated array)
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 8761592..08bb31d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -454,7 +454,17 @@ enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct
+ 
+ bool ggml_backend_supports_op(ggml_backend_t backend, const struct ggml_tensor * op) {
+     GGML_ASSERT(backend);
+-    return ggml_backend_dev_supports_op(backend->device, op);
++    if (!ggml_backend_dev_supports_op(backend->device, op)) {
++        return false;
++    }
++    if (backend->device->reg) {
++        const auto supports_instance = reinterpret_cast<ggml_backend_supports_op_instance_t>(
++            ggml_backend_reg_get_proc_address(backend->device->reg, "ggml_backend_supports_op_instance"));
++        if (supports_instance) {
++            return supports_instance(backend, op);
++        }
++    }
++    return true;
+ }
+ 
+ bool ggml_backend_supports_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 128883b..996f6bd 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -99,6 +99,8 @@ static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buf
+ struct ggml_backend_cpu_context {
+     int                 n_threads;
+     ggml_threadpool_t   threadpool;
++    ggml_threadpool_t   owned_threadpool;
++    int                 owned_n_threads;
+ 
+     uint8_t *           work_data;
+     size_t              work_size;
+@@ -118,10 +120,27 @@ static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
+ static void ggml_backend_cpu_free(ggml_backend_t backend) {
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+     delete[] cpu_ctx->work_data;
++    ggml_threadpool_free(cpu_ctx->owned_threadpool);
+     delete cpu_ctx;
+     delete backend;
+ }
+ 
++// Only null (default) pools are owned here; explicit pools remain caller-owned.
++static ggml_threadpool_t ggml_backend_cpu_get_default_threadpool(ggml_backend_cpu_context * ctx, int n_threads) {
++    if (ctx->owned_threadpool && ctx->owned_n_threads < n_threads) {
++        ggml_threadpool_free(ctx->owned_threadpool);
++        ctx->owned_threadpool = NULL;
++    }
++    if (!ctx->owned_threadpool) {
++        struct ggml_threadpool_params params = ggml_threadpool_params_default(n_threads);
++        // Separate hybrid CPU pools must not idle-spin while another backend is running.
++        params.poll = 0;
++        ctx->owned_threadpool = ggml_threadpool_new(&params);
++        ctx->owned_n_threads = n_threads;
++    }
++    return ctx->owned_threadpool;
++}
++
+ struct ggml_backend_plan_cpu {
+     struct ggml_cplan cplan;
+     struct ggml_cgraph cgraph;
+@@ -162,9 +181,14 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
+ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
+     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
+ 
+-    return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
+-
+-    GGML_UNUSED(backend);
++    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
++    // Do not retain an owned pool in a plan: another compute may resize it.
++    // Keep the plan's original thread count and borrowed external-pool snapshot.
++    struct ggml_cplan cplan = cpu_plan->cplan;
++    if (!cplan.threadpool) {
++        cplan.threadpool = ggml_backend_cpu_get_default_threadpool(cpu_ctx, cplan.n_threads);
++    }
++    return ggml_graph_compute(&cpu_plan->cgraph, &cplan);
+ }
+ 
+ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+@@ -182,6 +206,9 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
+         cpu_ctx->work_size = cplan.work_size;
+     }
+     cplan.work_data = (uint8_t *)cpu_ctx->work_data;
++    if (!cplan.threadpool) {
++        cplan.threadpool = ggml_backend_cpu_get_default_threadpool(cpu_ctx, cplan.n_threads);
++    }
+ 
+     cplan.abort_callback      = cpu_ctx->abort_callback;
+     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
+@@ -225,6 +252,8 @@ ggml_backend_t ggml_backend_cpu_init(void) {
+ 
+     ctx->n_threads           = GGML_DEFAULT_N_THREADS;
+     ctx->threadpool          = NULL;
++    ctx->owned_threadpool    = NULL;
++    ctx->owned_n_threads     = 0;
+     ctx->work_data           = NULL;
+     ctx->work_size           = 0;
+     ctx->abort_callback      = NULL;
+@@ -266,6 +295,9 @@ void ggml_backend_cpu_set_threadpool(ggml_backend_t backend_cpu, ggml_threadpool
+         // already had a different threadpool, pause/suspend it before switching
+         ggml_threadpool_pause(ctx->threadpool);
+     }
++    if (ctx->owned_threadpool && threadpool) {
++        ggml_threadpool_pause(ctx->owned_threadpool);
++    }
+     ctx->threadpool = threadpool;
+ }
+ 
+diff --git a/ggml/src/ggml-edgetpu.cpp b/ggml/src/ggml-edgetpu.cpp
+index 1ed1d9a..931f6be 100644
+--- a/ggml/src/ggml-edgetpu.cpp
++++ b/ggml/src/ggml-edgetpu.cpp
+@@ -412,6 +412,7 @@ struct LayerKeyHash {
+ 
+ struct ggml_backend_edgetpu_context {
+     int n_threads = 4;
++    ggml_backend_t fallback_cpu = nullptr;
+     uint32_t m_tile = kDefaultTileM;
+     uint64_t max_weight_bytes = kDefaultMaxMB * 1024ULL * 1024ULL;
+     uint64_t used_weight_bytes = 0;
+@@ -427,8 +428,14 @@ struct ggml_backend_edgetpu_context {
+     std::vector<uint8_t> io_out_fallback;
+     std::vector<float> row_f32_tmp;
+     std::vector<float> amax_x_tmp;
++    uint64_t fallback_ggml_us = 0;
++    uint64_t fallback_legacy_us = 0;
+ 
+     ~ggml_backend_edgetpu_context() {
++        if (fallback_ggml_us || fallback_legacy_us) {
++            ETPU_LOGI("fallback_time: scope=backend_lifetime ggml=%.3fms legacy=%.3fms",
++                      fallback_ggml_us / 1000.0, fallback_legacy_us / 1000.0);
++        }
+         const uint64_t ops_tpu = g_stats.ops_tpu.load();
+         const uint64_t tiles_tpu = g_stats.tiles_tpu.load();
+         const uint64_t ops_fb = g_stats.ops_cpu_fallback.load();
+@@ -466,6 +473,7 @@ struct ggml_backend_edgetpu_context {
+             delete kv.second;
+         }
+         layers.clear();
++        if (fallback_cpu) ggml_backend_free(fallback_cpu);
+         io_in.free_all();
+         io_out.free_all();
+     }
+@@ -489,7 +497,22 @@ static bool ensure_io_buffers(ggml_backend_edgetpu_context * ctx, size_t in_byte
+     return true;
+ }
+ 
+-static void cpu_fallback_mul_mat(ggml_backend_edgetpu_context * ctx, const struct ggml_tensor * dst) {
++static void cpu_fallback_mul_mat(ggml_backend_edgetpu_context * ctx, struct ggml_tensor * dst) {
++    const uint64_t fallback_t0 = now_us();
++    // This node and both inputs already have host buffers. Execute just this
++    // node, not its producers, with the same quantized kernels as strict CPU.
++    if (!ctx->fallback_cpu) ctx->fallback_cpu = ggml_backend_cpu_init();
++    if (ctx->fallback_cpu && ggml_backend_supports_op(ctx->fallback_cpu, dst)) {
++        ggml_backend_cpu_set_n_threads(ctx->fallback_cpu, std::min(ctx->n_threads, 4));
++        ggml_cgraph graph{};
++        graph.nodes = &dst;
++        graph.n_nodes = graph.size = 1;
++        if (ggml_backend_graph_compute(ctx->fallback_cpu, &graph) == GGML_STATUS_SUCCESS) {
++            g_stats.ops_cpu_fallback.fetch_add(1);
++            ctx->fallback_ggml_us += now_us() - fallback_t0;
++            return;
++        }
++    }
+     const struct ggml_tensor * src0 = dst->src[0];
+     const struct ggml_tensor * src1 = dst->src[1];
+     const int64_t K = src0->ne[0];
+@@ -575,6 +598,7 @@ static void cpu_fallback_mul_mat(ggml_backend_edgetpu_context * ctx, const struc
+         for (auto & th : threads) th.join();
+     }
+     g_stats.ops_cpu_fallback.fetch_add(1);
++    ctx->fallback_legacy_us += now_us() - fallback_t0;
+ }
+ 
+ static CompiledLayer * get_or_compile_layer(ggml_backend_edgetpu_context * ctx, const struct ggml_tensor * src0) {
+@@ -1005,6 +1029,13 @@ static void ggml_backend_edgetpu_set_n_threads(ggml_backend_t backend, int n_thr
+     static_cast<ggml_backend_edgetpu_context *>(backend->context)->n_threads = std::max(1, n_threads);
+ }
+ 
++// Load-time, per-instance policy; never invalidate already compiled layers.
++static void ggml_backend_edgetpu_set_max_weight_bytes(ggml_backend_t backend, uint64_t max_weight_bytes) {
++    if (!ggml_backend_is_edgetpu(backend)) return;
++    auto * ctx = static_cast<ggml_backend_edgetpu_context *>(backend->context);
++    if (ctx->layers.empty()) ctx->max_weight_bytes = max_weight_bytes;
++}
++
+ static const char * dev_get_name(ggml_backend_dev_t dev) {
+     GGML_UNUSED(dev);
+     return "EdgeTPU";
+@@ -1146,11 +1177,29 @@ static ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index) {
+     return &dev;
+ }
+ 
++static bool supports_op_instance(ggml_backend_t backend, const ggml_tensor * op) {
++    if (op->op != GGML_OP_MUL_MAT || !op->src[0]->data) {
++        return true;
++    }
++    const auto * ctx = static_cast<const ggml_backend_edgetpu_context *>(backend->context);
++    const auto * weight = op->src[0];
++    const LayerKey key{weight->data, static_cast<uint32_t>(weight->ne[0]), static_cast<uint32_t>(weight->ne[1])};
++    const auto found = ctx->layers.find(key);
++    // A rejected layer already uses CPU math; avoid repeated accelerator splits on later graphs.
++    return found == ctx->layers.end() || !found->second->failed;
++}
++
+ static void * reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++    if (std::strcmp(name, "ggml_backend_supports_op_instance") == 0) {
++        return reinterpret_cast<void *>(supports_op_instance);
++    }
+     if (std::strcmp(name, "ggml_backend_set_n_threads") == 0) {
+         return reinterpret_cast<void *>(ggml_backend_edgetpu_set_n_threads);
+     }
++    if (std::strcmp(name, "ggml_backend_edgetpu_set_max_weight_bytes") == 0) {
++        return reinterpret_cast<void *>(ggml_backend_edgetpu_set_max_weight_bytes);
++    }
+     return nullptr;
+ }
+ 
+diff --git a/src/arch/parakeet/model.cpp b/src/arch/parakeet/model.cpp
+index 793efd7..d542bfe 100644
+--- a/src/arch/parakeet/model.cpp
++++ b/src/arch/parakeet/model.cpp
+@@ -399,8 +399,8 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
+ 
+     // Variant defaulting belongs in the family handler. The variant
+     // string is descriptive metadata (surfaced via
+-    // transcribe_model_variant_string) and drives no behavior decision;
+-    // capability differences are expressed as stt.capability.* /
++    // transcribe_model_variant_string). Only measured backend performance
++    // policy uses its identity; capability differences use stt.capability.* /
+     // general.languages KV, read below.
+     if (loader.variant().empty()) {
+         m->variant = k_default_variant;
+@@ -518,6 +518,8 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
+         return st;
+     }
+ 
++    transcribe::load_common::configure_model_backends(m->plan, "parakeet", m->variant);
++
+     m->backend         = ggml_backend_name(m->plan.primary);
+     m->primary_backend = m->plan.primary;
+ 
+diff --git a/src/transcribe-load-common.cpp b/src/transcribe-load-common.cpp
+index 157add2..6f3121d 100644
+--- a/src/transcribe-load-common.cpp
++++ b/src/transcribe-load-common.cpp
+@@ -29,6 +29,28 @@
+ 
+ namespace transcribe::load_common {
+ 
++void configure_model_backends(const BackendPlan & plan, const std::string & family, const std::string & variant) {
++    // Only this canonical GGUF variant has corpus parity evidence for this budget.
++    if (family != "parakeet" || variant != "unified-en-0.6b") {
++        return;
++    }
++    const char * override_mb = std::getenv("TRANSCRIBE_EDGETPU_MAX_MB");
++    if (override_mb != nullptr && override_mb[0] != '\0') {
++        return;
++    }
++    using set_budget_t = void (*)(ggml_backend_t, uint64_t);
++    for (ggml_backend_t backend : plan.scheduler_list) {
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        auto set_budget        = reg != nullptr ? reinterpret_cast<set_budget_t>(ggml_backend_reg_get_proc_address(
++                                                      reg, "ggml_backend_edgetpu_set_max_weight_bytes")) :
++                                                  nullptr;
++        if (set_budget != nullptr) {
++            set_budget(backend, 160ULL * 1024 * 1024);
++        }
++    }
++}
++
+ // GPUs below MTLGPUFamilyApple7 (Intel iGPUs, AMD dGPUs on Intel Macs) have
+ // no simdgroup matrix multiply; ggml's fallback matmul kernels silently
+ // produce garbage transcripts there (Handy issue #1608). No generic ggml
+diff --git a/src/transcribe-load-common.h b/src/transcribe-load-common.h
+index ddd7111..b8a1d75 100644
+--- a/src/transcribe-load-common.h
++++ b/src/transcribe-load-common.h
+@@ -86,6 +86,10 @@ transcribe_status init_backends(transcribe_backend_request requested,
+                                 const char *               error_tag,
+                                 BackendPlan &              out);
+ 
++// Apply measured model-specific performance policy before the first graph.
++// Missing backend extension procs are a no-op; benchmark env overrides win.
++void configure_model_backends(const BackendPlan & plan, const std::string & family, const std::string & variant);
++
+ // Stream every tensor in `ctx_meta` from the GGUF data section on
+ // disk into its already-allocated backend buffer slot via
+ // ggml_backend_tensor_set. The backend buffer must already be
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index dfccaa6..90cd133 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -146,6 +146,29 @@ transcribe_apply_warnings(transcribe_backend_init_unit)
+ add_test(NAME transcribe_backend_init_unit
+     COMMAND transcribe_backend_init_unit)
+ 
++add_executable(transcribe_backend_instance_support_unit backend_instance_support_unit.cpp)
++target_link_libraries(transcribe_backend_instance_support_unit PRIVATE ggml)
++target_include_directories(transcribe_backend_instance_support_unit PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
++transcribe_apply_warnings(transcribe_backend_instance_support_unit)
++add_test(NAME transcribe_backend_instance_support_unit COMMAND transcribe_backend_instance_support_unit)
++
++add_executable(transcribe_backend_model_policy_unit backend_model_policy_unit.cpp)
++target_link_libraries(transcribe_backend_model_policy_unit PRIVATE transcribe ggml)
++target_include_directories(transcribe_backend_model_policy_unit PRIVATE
++    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/ggml/src)
++transcribe_apply_warnings(transcribe_backend_model_policy_unit)
++add_test(NAME transcribe_backend_model_policy_unit COMMAND transcribe_backend_model_policy_unit)
++
++# Linux static link wrappers count real pool/worker lifetime without production hooks.
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS AND NOT GGML_OPENMP)
++    add_executable(transcribe_backend_cpu_threadpool_unit backend_cpu_threadpool_unit.cpp)
++    target_link_libraries(transcribe_backend_cpu_threadpool_unit PRIVATE ggml)
++    target_link_options(transcribe_backend_cpu_threadpool_unit PRIVATE
++        -Wl,--wrap=ggml_threadpool_new -Wl,--wrap=ggml_threadpool_free -Wl,--wrap=pthread_create)
++    transcribe_apply_warnings(transcribe_backend_cpu_threadpool_unit)
++    add_test(NAME transcribe_backend_cpu_threadpool_unit COMMAND transcribe_backend_cpu_threadpool_unit)
++endif()
++
+ # -----------------------------------------------------------------------------
+ # Parakeet chunked_limited_with_rc attention mask unit test
+ # -----------------------------------------------------------------------------
+diff --git a/tests/backend_cpu_threadpool_unit.cpp b/tests/backend_cpu_threadpool_unit.cpp
+new file mode 100644
+index 0000000..c0a273b
+--- /dev/null
++++ b/tests/backend_cpu_threadpool_unit.cpp
+@@ -0,0 +1,267 @@
++// Link wrappers observe the real CPU backend, not a copy of its implementation.
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-alloc.h"
++
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <pthread.h>
++#include <vector>
++
++namespace {
++int pools_created = 0;
++int pools_freed = 0;
++uint32_t expected_poll = 0;
++std::atomic<int> workers_created{0};
++#define CHECK(cond) do { if (!(cond)) { \
++    std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++    std::exit(1); } } while (0)
++}
++
++extern "C" {
++ggml_threadpool_t __real_ggml_threadpool_new(ggml_threadpool_params * params);
++void __real_ggml_threadpool_free(ggml_threadpool_t pool);
++int __real_pthread_create(pthread_t *, const pthread_attr_t *, void * (*)(void *), void *);
++
++ggml_threadpool_t __wrap_ggml_threadpool_new(ggml_threadpool_params * params) {
++    CHECK(params->poll == expected_poll);
++    ++pools_created;
++    return __real_ggml_threadpool_new(params);
++}
++void __wrap_ggml_threadpool_free(ggml_threadpool_t pool) {
++    if (pool) { ++pools_freed; }
++    __real_ggml_threadpool_free(pool);
++}
++int __wrap_pthread_create(pthread_t * thread, const pthread_attr_t * attr,
++                          void * (*entry)(void *), void * data) {
++    ++workers_created;
++    return __real_pthread_create(thread, attr, entry, data);
++}
++}
++
++namespace {
++struct Graph {
++    ggml_context * ctx;
++    ggml_cgraph * graph;
++    ggml_tensor * output;
++    ggml_backend_buffer_t buffer;
++    std::vector<float> expected;
++
++    explicit Graph(ggml_backend_t backend) {
++        ctx = ggml_init({2 * 1024 * 1024, nullptr, true});
++        CHECK(ctx);
++        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 32, 32);
++        auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 8);
++        output = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), 0.5f);
++        graph = ggml_new_graph(ctx);
++        ggml_build_forward_expand(graph, output);
++        buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        CHECK(buffer);
++        std::vector<ggml_fp16_t> av(32 * 32);
++        std::vector<float> bv(32 * 8);
++        for (size_t i = 0; i < av.size(); ++i) {
++            av[i] = ggml_fp32_to_fp16(float(int(i % 13) - 6) / 16.0f);
++        }
++        for (size_t i = 0; i < bv.size(); ++i) { bv[i] = float(int(i % 7) - 3) / 16.0f; }
++        expected.resize(32 * 8);
++        for (int col = 0; col < 8; ++col) {
++            for (int row = 0; row < 32; ++row) {
++                float sum = 0.0f;
++                for (int k = 0; k < 32; ++k) {
++                    sum += ggml_fp16_to_fp32(av[row * 32 + k]) * bv[col * 32 + k];
++                }
++                expected[col * 32 + row] = 0.5f * sum;
++            }
++        }
++        ggml_backend_tensor_set(a, av.data(), 0, av.size() * sizeof(av[0]));
++        ggml_backend_tensor_set(b, bv.data(), 0, bv.size() * sizeof(bv[0]));
++    }
++    void verify() const {
++        std::vector<float> actual(expected.size());
++        ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
++        for (size_t i = 0; i < actual.size(); ++i) {
++            CHECK(std::isfinite(actual[i]) && std::fabs(actual[i] - expected[i]) < 1e-5f);
++        }
++    }
++    void compute(ggml_backend_t backend) const {
++        CHECK(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
++        verify();
++    }
++    void compute_plan(ggml_backend_t backend, ggml_backend_graph_plan_t plan) const {
++        CHECK(ggml_backend_graph_plan_compute(backend, plan) == GGML_STATUS_SUCCESS);
++        verify();
++    }
++    ~Graph() { ggml_backend_buffer_free(buffer); ggml_free(ctx); }
++};
++
++void copy_and_observe(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * data) {
++    static_cast<std::atomic<int> *>(data)->fetch_or(1 << ith);
++    auto * input = static_cast<const float *>(src->data);
++    auto * output = static_cast<float *>(dst->data);
++    for (int64_t i = ith; i < ggml_nelements(src); i += nth) { output[i] = input[i]; }
++}
++
++void test_active_tasks(ggml_backend_t backend) {
++    auto * ctx = ggml_init({1024 * 1024, nullptr, true});
++    CHECK(ctx);
++    std::atomic<int> active_mask{0};
++    auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
++    auto * out1 = ggml_map_custom1(ctx, input, copy_and_observe, 1, &active_mask);
++    auto * out4 = ggml_map_custom1(ctx, input, copy_and_observe, 4, &active_mask);
++    auto * graph1 = ggml_new_graph(ctx);
++    auto * graph4 = ggml_new_graph(ctx);
++    ggml_build_forward_expand(graph1, out1);
++    ggml_build_forward_expand(graph4, out4);
++    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    CHECK(buffer);
++    float values[32];
++    for (int i = 0; i < 32; ++i) { values[i] = float(i) / 16.0f; }
++    ggml_backend_tensor_set(input, values, 0, sizeof(values));
++    const int created = pools_created;
++    const int workers = workers_created;
++    ggml_backend_cpu_set_n_threads(backend, 4);
++    for (int i = 0; i < 40; ++i) {
++        active_mask = 0;
++        auto * graph = i % 2 ? graph4 : graph1;
++        CHECK(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
++        CHECK(active_mask == (i % 2 ? 15 : 1));
++        float actual[32];
++        ggml_backend_tensor_get(i % 2 ? out4 : out1, actual, 0, sizeof(actual));
++        for (int j = 0; j < 32; ++j) { CHECK(actual[j] == values[j]); }
++    }
++    ggml_backend_cpu_set_n_threads(backend, 2);
++    auto plan2 = ggml_backend_graph_plan_create(backend, graph4);
++    CHECK(plan2);
++    ggml_backend_cpu_set_n_threads(backend, 4);
++    active_mask = 0;
++    CHECK(ggml_backend_graph_plan_compute(backend, plan2) == GGML_STATUS_SUCCESS);
++    CHECK(active_mask == 3); // retained plan still runs two tasks, not pool capacity four
++    ggml_backend_graph_plan_free(backend, plan2);
++    CHECK(pools_created == created && workers_created == workers);
++    ggml_backend_cpu_set_n_threads(backend, 2);
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++}
++
++bool abort_graph(void * data) { return *static_cast<bool *>(data); }
++
++void test_lifecycle() {
++    auto backend = ggml_backend_cpu_init();
++    CHECK(backend);
++    Graph graph(backend);
++    ggml_backend_cpu_set_n_threads(backend, 2);
++    auto plan2 = ggml_backend_graph_plan_create(backend, graph.graph);
++    CHECK(plan2 && pools_created == 0); // lazy, including retained plans
++    for (int i = 0; i < 20; ++i) { graph.compute(backend); }
++    CHECK(pools_created == 1 && pools_freed == 0 && workers_created == 1);
++    for (int i = 0; i < 20; ++i) { graph.compute_plan(backend, plan2); }
++    CHECK(pools_created == 1 && workers_created == 1);
++
++    ggml_backend_cpu_set_n_threads(backend, 4);
++    graph.compute(backend);
++    CHECK(pools_created == 2 && pools_freed == 1 && workers_created == 4);
++    // The old plan must not hold the just-freed two-thread pool.
++    graph.compute_plan(backend, plan2);
++    CHECK(pools_created == 2 && pools_freed == 1 && workers_created == 4);
++    ggml_backend_cpu_set_n_threads(backend, 2);
++    graph.compute(backend);
++    CHECK(pools_created == 2);
++
++    ggml_backend_cpu_set_n_threads(backend, 4);
++    auto plan4 = ggml_backend_graph_plan_create(backend, graph.graph);
++    CHECK(plan4);
++    ggml_backend_cpu_set_n_threads(backend, 2);
++    graph.compute_plan(backend, plan4);
++    CHECK(pools_created == 2 && pools_freed == 1);
++    for (int i = 0; i < 20; ++i) { graph.compute_plan(backend, plan4); }
++    CHECK(pools_created == 2);
++    graph.compute_plan(backend, plan2);
++    CHECK(pools_created == 2 && pools_freed == 1);
++    test_active_tasks(backend);
++
++    auto params = ggml_threadpool_params_default(2);
++    CHECK(params.poll == 50); // global/caller defaults are not the private backend policy
++    params.poll = expected_poll = 17;
++    auto external = ggml_threadpool_new(&params);
++    params.n_threads = 4;
++    auto external4 = ggml_threadpool_new(&params);
++    CHECK(external && external4 && params.poll == 17);
++    expected_poll = 0;
++    ggml_backend_cpu_set_threadpool(backend, external);
++    auto external_plan = ggml_backend_graph_plan_create(backend, graph.graph);
++    CHECK(external_plan);
++    const int created = pools_created;
++    const int freed = pools_freed;
++    const int workers = workers_created;
++    for (int i = 0; i < 20; ++i) { graph.compute(backend); }
++    ggml_backend_cpu_set_threadpool(backend, external4);
++    graph.compute(backend);
++    ggml_backend_cpu_set_threadpool(backend, nullptr);
++    graph.compute(backend);
++    // An external plan keeps its original borrowed snapshot after detach.
++    graph.compute_plan(backend, external_plan);
++    // A null-pool plan stays default-owned even if an external pool is now attached.
++    ggml_backend_cpu_set_threadpool(backend, external4);
++    graph.compute_plan(backend, plan2);
++    CHECK(pools_created == created && pools_freed == freed && workers_created == workers);
++
++    bool abort = true;
++    ggml_backend_cpu_set_threadpool(backend, nullptr);
++    ggml_backend_cpu_set_abort_callback(backend, abort_graph, &abort);
++    CHECK(ggml_backend_graph_compute(backend, graph.graph) == GGML_STATUS_ABORTED);
++    abort = false;
++    graph.compute(backend);
++    auto abort_plan = ggml_backend_graph_plan_create(backend, graph.graph);
++    CHECK(abort_plan);
++    ggml_backend_cpu_set_abort_callback(backend, nullptr, nullptr);
++    abort = true;
++    CHECK(ggml_backend_graph_plan_compute(backend, abort_plan) == GGML_STATUS_ABORTED);
++    abort = false;
++    graph.compute_plan(backend, abort_plan);
++    CHECK(pools_created == created && pools_freed == freed && workers_created == workers);
++
++    ggml_backend_graph_plan_free(backend, plan2);
++    ggml_backend_graph_plan_free(backend, plan4);
++    ggml_backend_graph_plan_free(backend, external_plan);
++    ggml_backend_graph_plan_free(backend, abort_plan);
++    ggml_backend_cpu_set_threadpool(backend, external);
++    ggml_backend_free(backend);
++    CHECK(pools_freed == freed + 1); // only owned pool, never external
++
++    // Caller pools are still usable after backend teardown, then caller-freed once.
++    backend = ggml_backend_cpu_init();
++    ggml_backend_cpu_set_n_threads(backend, 2);
++    ggml_backend_cpu_set_threadpool(backend, external);
++    graph.compute(backend);
++    ggml_backend_cpu_set_threadpool(backend, external4);
++    graph.compute(backend);
++    ggml_backend_free(backend);
++    CHECK(pools_freed == freed + 1);
++    ggml_threadpool_free(external);
++    ggml_threadpool_free(external4);
++    CHECK(params.poll == 17);
++    CHECK(pools_created == pools_freed);
++}
++}
++
++int main() {
++    auto unused = ggml_backend_cpu_init();
++    ggml_backend_free(unused);
++    CHECK(pools_created == 0 && pools_freed == 0);
++    test_lifecycle();
++    for (int i = 0; i < 20; ++i) {
++        auto backend = ggml_backend_cpu_init();
++        Graph graph(backend);
++        ggml_backend_cpu_set_n_threads(backend, i % 2 ? 0 : 2);
++        graph.compute(backend);
++        graph.compute(backend);
++        ggml_backend_free(backend);
++        CHECK(pools_created == pools_freed);
++    }
++    std::printf("PASS real CPU backend: numerical, repeated graphs/plans, 2->4->2, old plans, owned poll=1, external poll unchanged, external ownership, abort/retry, teardown; pools=%d freed=%d workers=%d\n",
++                pools_created, pools_freed, int(workers_created));
++    return 0;
++}
+diff --git a/tests/backend_instance_support_unit.cpp b/tests/backend_instance_support_unit.cpp
+new file mode 100644
+index 0000000..2c1dcdc
+--- /dev/null
++++ b/tests/backend_instance_support_unit.cpp
+@@ -0,0 +1,119 @@
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-backend-impl.h"
++#include "ggml-cpu.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#define CHECK(cond) do { if (!(cond)) { \
++    std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++    std::exit(1); } } while (0)
++
++namespace {
++ggml_backend_t constrained = nullptr;
++bool reject_matmul = false;
++bool deny_scale = false;
++int instance_calls = 0;
++bool (*device_support)(ggml_backend_dev_t, const ggml_tensor *) = nullptr;
++
++bool instance_support(ggml_backend_t backend, const ggml_tensor * op) {
++    ++instance_calls;
++    return backend != constrained || !reject_matmul || op->op != GGML_OP_MUL_MAT;
++}
++
++bool device_support_wrapper(ggml_backend_dev_t device, const ggml_tensor * op) {
++    return !(deny_scale && op->op == GGML_OP_SCALE) && device_support(device, op);
++}
++
++void * get_proc(ggml_backend_reg_t, const char * name) {
++    return std::strcmp(name, "ggml_backend_supports_op_instance") == 0
++        ? reinterpret_cast<void *>(instance_support) : nullptr;
++}
++}
++
++int main() {
++    auto * primary = ggml_backend_cpu_init();
++    auto * fallback = ggml_backend_cpu_init();
++    CHECK(primary && fallback);
++    ggml_backend_cpu_set_n_threads(primary, 2);
++    ggml_backend_cpu_set_n_threads(fallback, 2);
++    auto * ctx = ggml_init({1024 * 1024, nullptr, true});
++    CHECK(ctx);
++    auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 8);
++    auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 4);
++    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, primary);
++    CHECK(buffer);
++    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    auto * product = ggml_mul_mat(ctx, a, b);
++    auto * output = ggml_scale(ctx, product, 0.5f);
++    float av[64], bv[32], expected[32];
++    for (int i = 0; i < 64; ++i) { av[i] = float(i % 5 - 2) / 4.0f; }
++    for (int i = 0; i < 32; ++i) { bv[i] = float(i % 7 - 3) / 8.0f; }
++    for (int col = 0; col < 4; ++col) {
++        for (int row = 0; row < 8; ++row) {
++            float sum = 0.0f;
++            for (int k = 0; k < 8; ++k) { sum += av[row * 8 + k] * bv[col * 8 + k]; }
++            expected[col * 8 + row] = 0.5f * sum;
++        }
++    }
++    ggml_backend_tensor_set(a, av, 0, sizeof(av));
++    ggml_backend_tensor_set(b, bv, 0, sizeof(bv));
++    CHECK(ggml_backend_supports_op(primary, product)); // Existing registry has no extension.
++
++    auto * original_device = primary->device;
++    auto reg = *original_device->reg;
++    reg.iface.get_proc_address = get_proc;
++    auto dev = *original_device;
++    device_support = dev.iface.supports_op;
++    dev.iface.supports_op = device_support_wrapper;
++    dev.reg = &reg;
++    primary->device = fallback->device = &dev;
++    constrained = primary;
++    reject_matmul = true;
++    CHECK(!ggml_backend_supports_op(primary, product));
++    CHECK(ggml_backend_supports_op(fallback, product)); // Instance isolation.
++    CHECK(ggml_backend_dev_supports_op(&dev, product)); // Registry capability unchanged.
++    deny_scale = true;
++    const int calls = instance_calls;
++    CHECK(!ggml_backend_supports_op(primary, output));
++    CHECK(instance_calls == calls); // An extension cannot widen device support.
++    deny_scale = false;
++    reg.iface.get_proc_address = nullptr;
++    CHECK(ggml_backend_supports_op(primary, product));
++    reg.iface.get_proc_address = get_proc;
++    dev.reg = nullptr;
++    CHECK(ggml_backend_supports_op(primary, product));
++    dev.reg = &reg;
++
++    ggml_backend_t backends[] = {primary, fallback};
++    auto sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
++    CHECK(sched);
++    for (int round = 0; round < 4; ++round) {
++        reject_matmul = round % 2;
++        ggml_backend_sched_reset(sched);
++        product = ggml_mul_mat(ctx, a, b);
++        output = ggml_scale(ctx, product, 0.5f);
++        auto * graph = ggml_new_graph(ctx);
++        ggml_build_forward_expand(graph, output);
++        CHECK(product->data == nullptr && output->data == nullptr);
++        CHECK(ggml_backend_sched_alloc_graph(sched, graph));
++        CHECK(ggml_backend_sched_get_tensor_backend(sched, product) == (reject_matmul ? fallback : primary));
++        CHECK(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
++        float actual[32];
++        ggml_backend_tensor_get(output, actual, 0, sizeof(actual));
++        for (int i = 0; i < 32; ++i) {
++            CHECK(std::isfinite(actual[i]) && std::fabs(actual[i] - expected[i]) < 1e-6f);
++        }
++    }
++    ggml_backend_sched_free(sched);
++    primary->device = fallback->device = original_device;
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    ggml_backend_free(primary);
++    ggml_backend_free(fallback);
++    std::puts("PASS: optional instance narrowing, isolation, device guard, rescheduling and numerical parity");
++}
+diff --git a/tests/backend_model_policy_unit.cpp b/tests/backend_model_policy_unit.cpp
+new file mode 100644
+index 0000000..065b93a
+--- /dev/null
++++ b/tests/backend_model_policy_unit.cpp
+@@ -0,0 +1,165 @@
++// Model policy is selected by canonical metadata, not paths or process mutation.
++#include "ggml-backend-impl.h"
++#include "ggml-cpu.h"
++#include "ggml-impl.h"
++#include "transcribe-load-common.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++int failures = 0;
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        if (!(cond)) {                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++            ++failures;                                                          \
++        }                                                                        \
++    } while (0)
++
++void set_override(const char * value) {
++#if defined(_WIN32)
++    _putenv_s("TRANSCRIBE_EDGETPU_MAX_MB", value != nullptr ? value : "");
++#else
++    if (value != nullptr) {
++        setenv("TRANSCRIBE_EDGETPU_MAX_MB", value, 1);
++    } else {
++        unsetenv("TRANSCRIBE_EDGETPU_MAX_MB");
++    }
++#endif
++}
++
++void set_budget(ggml_backend_t backend, uint64_t bytes) {
++    *static_cast<uint64_t *>(backend->context) = bytes;
++}
++
++void * get_proc(ggml_backend_reg_t, const char * name) {
++    return std::strcmp(name, "ggml_backend_edgetpu_set_max_weight_bytes") == 0 ? reinterpret_cast<void *>(set_budget) :
++                                                                                 nullptr;
++}
++
++void test_policy() {
++    const char *      old          = std::getenv("TRANSCRIBE_EDGETPU_MAX_MB");
++    const bool        had_override = old != nullptr;
++    const std::string saved        = old != nullptr ? old : "";
++    set_override(nullptr);
++    ggml_backend_reg reg{};
++    reg.iface.get_proc_address = get_proc;
++    ggml_backend_device dev{};
++    dev.reg                    = &reg;
++    uint64_t     first_budget  = 440ULL * 1024 * 1024;
++    uint64_t     second_budget = first_budget;
++    ggml_backend first{};
++    first.device        = &dev;
++    first.context       = &first_budget;
++    ggml_backend second = first;
++    second.context      = &second_budget;
++    transcribe::BackendPlan plan;
++    plan.scheduler_list = { &first };
++    using transcribe::load_common::configure_model_backends;
++    configure_model_backends(plan, "whisper", "unified-en-0.6b");
++    configure_model_backends(plan, "parakeet", "tdt-0.6b-v2");
++    configure_model_backends(plan, "parakeet", "");
++    configure_model_backends(plan, "parakeet", "parakeet-unified-en-0.6b.gguf");
++    CHECK(first_budget == second_budget);
++    for (const char * override_mb : { "440", "32", "invalid" }) {
++        set_override(override_mb);
++        configure_model_backends(plan, "parakeet", "unified-en-0.6b");
++        CHECK(first_budget == second_budget);
++        CHECK(std::strcmp(std::getenv("TRANSCRIBE_EDGETPU_MAX_MB"), override_mb) == 0);
++    }
++    set_override("");
++    configure_model_backends(plan, "parakeet", "unified-en-0.6b");
++    CHECK(first_budget == 160ULL * 1024 * 1024);
++    CHECK(second_budget == 440ULL * 1024 * 1024);
++    CHECK(std::strcmp(std::getenv("TRANSCRIBE_EDGETPU_MAX_MB"), "") == 0);
++    reg.iface.get_proc_address = nullptr;
++    plan.scheduler_list        = { &second };
++    configure_model_backends(plan, "parakeet", "unified-en-0.6b");
++    CHECK(second_budget == 440ULL * 1024 * 1024);
++    dev.reg = nullptr;
++    configure_model_backends(plan, "parakeet", "unified-en-0.6b");
++    second.device = nullptr;
++    configure_model_backends(plan, "parakeet", "unified-en-0.6b");
++    plan.scheduler_list.clear();
++    configure_model_backends(plan, "parakeet", "unified-en-0.6b");
++    set_override(had_override ? saved.c_str() : nullptr);
++}
++
++// Reproduce the saved fallback's single-node graph on host buffers. An input
++// with a producer must be consumed as-is, never recursively recomputed.
++void test_saved_graph(ggml_type type) {
++    constexpr int  K = 256, N = 32, M = 4;
++    ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
++    CHECK(ctx != nullptr);
++    if (ctx == nullptr) {
++        return;
++    }
++    ggml_tensor *         weights   = ggml_new_tensor_2d(ctx, type, K, N);
++    ggml_tensor *         leaf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
++    ggml_tensor *         input     = ggml_scale(ctx, leaf, 2.0f);
++    ggml_tensor *         dst       = ggml_mul_mat(ctx, weights, input);
++    ggml_tensor *         reference = ggml_mul_mat(ctx, weights, leaf);
++    ggml_backend_t        cpu       = ggml_backend_cpu_init();
++    ggml_backend_buffer_t buffer    = cpu != nullptr ? ggml_backend_alloc_ctx_tensors(ctx, cpu) : nullptr;
++    CHECK(buffer != nullptr);
++    if (buffer != nullptr) {
++        std::vector<float> w(K * N), x(K * M), expected(N * M), actual(N * M);
++        for (int i = 0; i < K * N; ++i) {
++            w[i] = std::sin(static_cast<float>(i)) * 0.125f;
++        }
++        for (int i = 0; i < K * M; ++i) {
++            x[i] = std::cos(static_cast<float>(i)) * 0.25f;
++        }
++        std::vector<uint8_t> packed(ggml_nbytes(weights));
++        ggml_quantize_chunk(type, w.data(), packed.data(), 0, N, K, nullptr);
++        ggml_backend_tensor_set(weights, packed.data(), 0, packed.size());
++        ggml_backend_tensor_set(leaf, x.data(), 0, x.size() * sizeof(float));
++        ggml_backend_tensor_set(input, x.data(), 0, x.size() * sizeof(float));
++        // Production receives a scheduler node already marked COMPUTE by
++        // graph construction. Build, but do not execute, its producer graph.
++        ggml_cgraph * original = ggml_new_graph(ctx);
++        ggml_build_forward_expand(original, dst);
++        ggml_cgraph * full = ggml_new_graph(ctx);
++        ggml_build_forward_expand(full, reference);
++        CHECK(ggml_backend_graph_compute(cpu, full) == GGML_STATUS_SUCCESS);
++        ggml_backend_tensor_get(reference, expected.data(), 0, expected.size() * sizeof(float));
++        for (int threads : { 1, 4 }) {
++            ggml_backend_cpu_set_n_threads(cpu, threads);
++            ggml_cgraph graph{};
++            graph.nodes   = &dst;
++            graph.n_nodes = graph.size = 1;
++            CHECK(ggml_backend_supports_op(cpu, dst));
++            CHECK(ggml_backend_graph_compute(cpu, &graph) == GGML_STATUS_SUCCESS);
++            ggml_backend_tensor_get(dst, actual.data(), 0, actual.size() * sizeof(float));
++            float max_error = 0.0f;
++            for (size_t i = 0; i < actual.size(); ++i) {
++                max_error = std::max(max_error, std::fabs(actual[i] - expected[i]));
++            }
++            std::fprintf(stderr, "saved graph type=%d threads=%d max_error=%g first=%g expected=%g\n",
++                         static_cast<int>(type), threads, max_error, actual[0], expected[0]);
++            CHECK(max_error < 1e-5f);
++        }
++        ggml_backend_buffer_free(buffer);
++    }
++    if (cpu != nullptr) {
++        ggml_backend_free(cpu);
++    }
++    ggml_free(ctx);
++}
++}  // namespace
++
++int main() {
++    test_policy();
++    test_saved_graph(GGML_TYPE_F32);
++    test_saved_graph(GGML_TYPE_F16);
++    test_saved_graph(GGML_TYPE_Q4_0);
++    test_saved_graph(GGML_TYPE_Q4_K);
++    std::fprintf(stderr, "backend model policy / saved graph: %d failures\n", failures);
++    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
++}
 -- 
 2.47.3
 

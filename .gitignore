@@ -7,3 +7,5 @@ nnapi-probe
 models/
 bench-build/
 futo-voice-input/
+__pycache__/
+*.pyc
